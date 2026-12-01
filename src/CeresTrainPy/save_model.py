@@ -268,11 +268,25 @@ def save_model(NAME : str,
     # below simpler method fails, probably due to use of .compile
     sample_inputs = [torch.rand(256, 64, TOTAL_INPUT_FEATURES_PER_SQUARE).to(convert_type).to(_model_device),
                      torch.rand(256, 64, config.NetDef_PriorStateDim).to(convert_type).to(_model_device)]
-    if getattr(model_nocompile, 'square_features', None) is not None or getattr(model_nocompile, 'fry_input', None) is not None:
+    # 2026-11-28: every block that indexes a table by PIECE CODE needs the valid record too (a random record gives codes
+    # far outside 0..12; on CPU the trace error is swallowed below, on GPU it is a device-side assert that poisons the
+    # CUDA context so the ONNX export after it fails as well: pzc256x8d2_tplpq).
+    _tpl_bank = getattr(model_nocompile, 'attn_templates', None)
+    _needs_codes = (getattr(model_nocompile, 'square_features', None) is not None
+                    or getattr(model_nocompile, 'fry_input', None) is not None
+                    or getattr(model_nocompile, 'fry_policy', None) is not None
+                    or getattr(model_nocompile, 'position_outcome', None) is not None
+                    or (_tpl_bank is not None and bool(getattr(_tpl_bank, 'has_piece', False)))
+                    or getattr(model_nocompile, 'reply_stream', None) is not None)
+    if _needs_codes:
       # SquareFeatures / FryInput read the piece one-hot as codes: a random record gives codes outside the tables
       # ("index out of range" in the trace). Trace with a valid record instead: every square empty, nothing else set.
       _valid = torch.zeros_like(sample_inputs[0])
       _valid[..., 0] = 1
+      # 2026-11-29: the reply stream's exact rules need both kings on the board (code 6 = our king, 12 = theirs)
+      if getattr(model_nocompile, 'reply_stream', None) is not None:
+        _valid[:, 4, 0] = 0; _valid[:, 4, 6] = 1
+        _valid[:, 60, 0] = 0; _valid[:, 60, 12] = 1
       sample_inputs[0] = _valid
 
     if False:

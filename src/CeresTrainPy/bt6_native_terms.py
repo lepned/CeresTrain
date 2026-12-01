@@ -82,12 +82,15 @@ class BT6NativeTerms(nn.Module):
     assert self.head_dim == self.cfg.head_dim, 'BT6EdgeValues: not with a q/k width other than the head width (grouped-query attention)'
     self.Ue = nn.Parameter(torch.zeros(self.cfg.heads, self.cfg.edge_channels, self.cfg.head_dim))
 
-  def attend(self, Q, K, V, bias, ctx: RelationContext, e: torch.Tensor, read_state: torch.Tensor):
+  def attend(self, Q, K, V, bias, ctx: RelationContext, e: torch.Tensor, read_state: torch.Tensor, norm: str = 'softmax'):
     """The whole attention of a term layer: (A @ V [B, heads, 64, hd] in V's dtype, H [B, heads, 64, 64]); with
     BT6EdgeValues the edge message m Ue is added to A @ V.
     With `fused` (config BT6FusedAttention) on CUDA outside ONNX export: the Triton kernel of bt6_fused_attn.py, which
     returns instead of H its per-(position, head) maximum [B, heads, 1, 1] (all the caller reads of H). The kernel has
-    no edge message: with BT6EdgeValues (refused together in config.py) the reference path runs."""
+    no edge message: with BT6EdgeValues (refused together in config.py) the reference path runs.
+    `norm` (2026-11-28): the owning attention's AttentionNorm, 'softmax' or 'softpick' (rectified softmax in place of
+    softmax_j(H); the gate, door and A @ V are unchanged). The Triton kernel is softmax only: refused with softpick."""
+    assert not (self.fused and norm != 'softmax'), 'BT6FusedAttention: the Triton kernel has no softpick (AttentionNorm)'
     if self.fused and self.Ue is None and Q.is_cuda and not torch.onnx.is_in_onnx_export():
       from bt6_fused_attn import fused_attend, supported
       if supported(self.cfg):
@@ -98,9 +101,10 @@ class BT6NativeTerms(nn.Module):
     cfg = self.cfg
     low = cfg.pair_autocast and L.dtype in (torch.bfloat16, torch.float16)
     if self.Ue is None:
-      return attention_core(L, door, gate_logits, V, cfg.gate_cap, None, cfg.output_gate_scale, low=low)
+      return attention_core(L, door, gate_logits, V, cfg.gate_cap, None, cfg.output_gate_scale, low=low, norm=norm)
     edge = ctx.edge_channels_last(e, V.dtype)                      # channels-last [B, 64 i, 64 j, C], one per state
-    out, H, m = attention_core(L, door, gate_logits, V, cfg.gate_cap, None, cfg.output_gate_scale, low=low, edge=edge)
+    out, H, m = attention_core(L, door, gate_logits, V, cfg.gate_cap, None, cfg.output_gate_scale, low=low, edge=edge,
+                               norm=norm)
     return out + torch.matmul(m, self.Ue.to(m.dtype)[None]), H
 
   @torch.no_grad()

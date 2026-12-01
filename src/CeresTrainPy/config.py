@@ -1936,6 +1936,59 @@ class Configuration:
       _nl = int(config_net_def.get('NumLayers', 0))
       if any(i < 1 or i >= _nl for i in self.NetDef_SquareFeaturesReinject) or len(set(self.NetDef_SquareFeaturesReinject)) != len(self.NetDef_SquareFeaturesReinject):
         raise ValueError(f'SquareFeaturesReinject {self.NetDef_SquareFeaturesReinject}: distinct layer indices in 1..NumLayers-1')
+    # Board-geometry mixing blocks (2026-11-28, board_mixers.py; puzzle-ladder night builds). Off by default; each runs
+    # AFTER the listed trunk layers and adds to the residual through a zero-init output projection (identity at init).
+    #   BoardConvLayers / BoardConvChannels (default 128): 8 x 8 depthwise convolution, king zone 3 x 3 + knight taps.
+    #   RayScanLayers / RayScanChannels (default 32 per direction): gated linear scan along the 8 rays of every square.
+    # MoveTokenEarlyReadLayer (layer index, default None = off): the move-token decoder also reads the trunk state after
+    #   that layer (rms-normalised): per-channel zero-init gain into its square memory, and a zero-init from / to
+    #   projection into every move token's input.
+    # EdgePolicyLogits: every move token's 4 slot logits += rms(edge[from, to]) . w (one zero-init [d_e, 1] projection
+    #   of the final edge state of its pair); needs MoveTokenEdgeInput (the decoder then already receives that state).
+    _nl_mix = int(config_net_def.get('NumLayers', 0))
+    for _mk in ('BoardConv', 'RayScan'):
+      _ml = [int(i) for i in (config_net_def.get(_mk + 'Layers', None) or [])]
+      if _ml and (any(i < 0 or i >= _nl_mix for i in _ml) or len(set(_ml)) != len(_ml)):
+        raise ValueError(f'{_mk}Layers {_ml}: distinct layer indices in 0..NumLayers-1')
+      setattr(self, f'NetDef_{_mk}Layers', sorted(_ml))
+      _mc = config_net_def.get(_mk + 'Channels', None)
+      if _mc is not None and not _ml:
+        raise ValueError(f'{_mk}Channels set without {_mk}Layers (silent no-op refused)')
+      setattr(self, f'NetDef_{_mk}Channels', int(_mc) if _mc is not None else (128 if _mk == 'BoardConv' else 32))
+    # 2026-11-28b: also a list of layer indices (the decoder reads every listed state, one zero-init set per state).
+    #   NetDef_MoveTokenEarlyReadLayers is the list; NetDef_MoveTokenEarlyReadLayer stays the first index (or None).
+    _er = config_net_def.get('MoveTokenEarlyReadLayer', None)
+    if _er is None or (isinstance(_er, (list, tuple)) and len(_er) == 0):
+      self.NetDef_MoveTokenEarlyReadLayers = []
+    elif isinstance(_er, (list, tuple)):
+      self.NetDef_MoveTokenEarlyReadLayers = [int(t) for t in _er]
+    else:
+      self.NetDef_MoveTokenEarlyReadLayers = [int(_er)]
+    self.NetDef_MoveTokenEarlyReadLayer = self.NetDef_MoveTokenEarlyReadLayers[0] if self.NetDef_MoveTokenEarlyReadLayers else None
+    if self.NetDef_MoveTokenEarlyReadLayers:
+      if not self.NetDef_UseMoveTokens:
+        raise ValueError('MoveTokenEarlyReadLayer needs UseMoveTokens (silent no-op refused)')
+      _erl = self.NetDef_MoveTokenEarlyReadLayers
+      if len(set(_erl)) != len(_erl) or any(not (0 <= t < _nl_mix - 1) for t in _erl):
+        raise ValueError(f'MoveTokenEarlyReadLayer {_er}: distinct layer indices in 0..NumLayers-2 '
+                         f'(the state after the last layer is what the decoder reads already)')
+    self.NetDef_EdgePolicyLogits = bool(config_net_def.get('EdgePolicyLogits', False))
+    if self.NetDef_EdgePolicyLogits and not (self.NetDef_UseMoveTokens and self.NetDef_MoveTokenEdgeInput):
+      raise ValueError('EdgePolicyLogits needs the move-token decoder with MoveTokenEdgeInput (an edge stream)')
+    if self.NetDef_BoardConvLayers or self.NetDef_RayScanLayers or self.NetDef_MoveTokenEarlyReadLayer is not None:
+      _bm_bad = []
+      if int(self.NetDef_LoopCount) != 1: _bm_bad.append('LoopCount 1')
+      if self.NetDef_PieceTokens > 0 or self.NetDef_RegisterTokens > 0: _bm_bad.append('no piece / register tokens')
+      if self.NetDef_NBTHyperConn > 0: _bm_bad.append('no hyper-connections')
+      if bool(config_net_def.get('DenseFormer', False)): _bm_bad.append('no DenseFormer')
+      if bool(config_net_def.get('FryInput', False)): _bm_bad.append('no FryInput (70 tokens)')
+      if bool(config_net_def.get('BT6Hybrid', False)) and not bool(config_net_def.get('BT6NativeLayers', False)):
+        _bm_bad.append('BT6Hybrid needs BT6NativeLayers')
+      if bool(config_net_def.get('TrainOn4BoardSequences', False)): _bm_bad.append('no TrainOn4BoardSequences')
+      if _bm_bad:
+        raise ValueError('BoardConvLayers / RayScanLayers / MoveTokenEarlyReadLayer need: ' + ', '.join(_bm_bad))
+    if self.NetDef_MoveTokenEarlyReadLayer is not None and self.Opt_MidDecoderPolicyWeight > 0:
+      raise ValueError('MoveTokenEarlyReadLayer: not wired with the mid-depth decoder')
     # Position-level outcome facts (2026-11-27b, position_outcome.py): to every square / to the value heads' input.
     self.NetDef_PositionOutcomeFeatures = bool(config_net_def.get('PositionOutcomeFeatures', False))
     self.NetDef_PositionOutcomeToValueHead = bool(config_net_def.get('PositionOutcomeToValueHead', False))
@@ -2020,6 +2073,47 @@ class Configuration:
                 'FFNNoBias: plain encoder trunk, no TSB / SoftMoE')
     if self.NetDef_MoveTokenGivesCheck and not bool(getattr(self, 'NetDef_UseMoveTokens', False)):
       raise ValueError('MoveTokenGivesCheck needs UseMoveTokens (silent no-op refused)')
+    # Post-move relation masks in the decoder attention (2026-11-28, move_relations.py; "BT6 for moves"):
+    #   MoveTokenRelations        (bool) six exact masks of the board after each candidate move (attacks from `to`,
+    #                             discovered lines through `from`, check lines, their king's flights, capturers /
+    #                             defenders of `to`) as zero-init BT6-style terms (C1 + q.Pq per head and channel) on
+    #                             the token -> square attention logits; step 0 == the control
+    #   MoveTokenRelationsCounts  (bool, default true) + a zero-init [6 x 9, MoveTokenDim] count table into the token input
+    #   MoveTokenRelationsSite    'auto' (default: the block's post-move attention when it has one, else its
+    #                             cross-attention) | 'cross' | 'post_move'
+    #   MoveTokenRelationsBlocks  list of decoder block indices (absent / 'all' = every block)
+    self.NetDef_MoveTokenRelations = bool(config_net_def.get('MoveTokenRelations', False))
+    self.NetDef_MoveTokenRelationsCounts = bool(config_net_def.get('MoveTokenRelationsCounts', True))
+    self.NetDef_MoveTokenRelationsSite = str(config_net_def.get('MoveTokenRelationsSite', 'auto') or 'auto')
+    _mrb = config_net_def.get('MoveTokenRelationsBlocks', None)
+    _mr_sub = [k for k in ('MoveTokenRelationsCounts', 'MoveTokenRelationsSite', 'MoveTokenRelationsBlocks') if k in config_net_def]
+    if not self.NetDef_MoveTokenRelations:
+      if _mr_sub:
+        raise ValueError(f'{", ".join(_mr_sub)} set without MoveTokenRelations (silent no-op refused)')
+      self.NetDef_MoveTokenRelationsBlocks = None
+    else:
+      def _mr_refuse(cond, what):
+        if cond:
+          raise ValueError(f'MoveTokenRelations: {what}')
+      _mr_refuse(not self.NetDef_UseMoveTokens, 'needs the move-token decoder (UseMoveTokens true) (silent no-op refused)')
+      _mr_refuse(bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences')
+      _mr_refuse(bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)')
+      _mr_refuse(self.NetDef_MoveTokenRelationsSite not in ('auto', 'cross', 'post_move'),
+                 f"MoveTokenRelationsSite must be 'auto', 'cross' or 'post_move', got {self.NetDef_MoveTokenRelationsSite!r}")
+      _nl_mr = int(self.NetDef_MoveTokenLayers)
+      if _mrb in (None, 'all', ''):
+        self.NetDef_MoveTokenRelationsBlocks = None
+        _mr_blocks = list(range(_nl_mr))
+      else:
+        _mr_refuse(not isinstance(_mrb, (list, tuple)), f"MoveTokenRelationsBlocks must be 'all' or a list of block indices, got {_mrb!r}")
+        _mr_blocks = [int(i) for i in _mrb]
+        _mr_refuse(not _mr_blocks or len(set(_mr_blocks)) != len(_mr_blocks) or any(i < 0 or i >= _nl_mr for i in _mr_blocks),
+                   f'MoveTokenRelationsBlocks must be unique block indices in [0, MoveTokenLayers={_nl_mr}), got {_mrb!r}')
+        self.NetDef_MoveTokenRelationsBlocks = sorted(_mr_blocks)
+      if self.NetDef_MoveTokenRelationsSite == 'post_move':
+        _pm_set = (set(range(_nl_mr)) if self.NetDef_MoveTokenPostMoveBlocks is None else set(self.NetDef_MoveTokenPostMoveBlocks))                   if self.NetDef_MoveTokenPostMove else set()
+        _mr_refuse(not set(_mr_blocks) <= _pm_set,
+                   f"MoveTokenRelationsSite 'post_move': blocks {sorted(set(_mr_blocks) - _pm_set)} have no post-move attention (MoveTokenPostMove / MoveTokenPostMoveBlocks)")
     if self.NetDef_SquareFeatures or any(getattr(self, 'NetDef_SquareFeatures' + _k) for _k in ('LinePairs', 'CheapestAttackers', 'AttackCounts', 'KingSafety', 'Ray2')):
       _fry_refuse(int(self.NetDef_PriorStateDim or 0) > 0, 'SquareFeatures: PriorStateDim must be 0')
       _fry_refuse(self.NetDef_PieceTokens > 0 or self.NetDef_RegisterTokens > 0, 'SquareFeatures: not wired with PieceTokens / RegisterTokens')
@@ -2092,6 +2186,357 @@ class Configuration:
     if self.NetDef_ValueHeadFry:
       _fry_refuse(float(self.Opt_HLGaussWeight or 0) <= 0, 'ValueHeadFry is the body of the HL-Gauss head: needs HLGaussWeight > 0')
       _fry_refuse(_lora, 'ValueHeadFry does not combine with LoRA')
+
+    # Top-k routed MoE FFN (ffn_moe.py, 2026-11-28; all off by default):
+    #   FFNMoEExperts  E experts per MoE layer (0 = off; then no other FFNMoE* key may be set)
+    #   FFNMoETopK     k experts per token (default 2), 1 <= k <= E; expert hidden = round(FFNMultiplier * ModelDim / k)
+    #   FFNMoELayers   list of layer indices, or 'alternate' (default) = layers 1, 3, 5, ...
+    #   FFNMoEAuxWeight  weight of the Switch load-balancing loss (default 0.01), averaged over the MoE layers
+    # Plain (non-NBT) trunk, LoopCount 1 only.
+    _moe_keys = ('FFNMoEExperts', 'FFNMoETopK', 'FFNMoELayers', 'FFNMoEAuxWeight')
+    self.NetDef_FFNMoEExperts = int(config_net_def.get('FFNMoEExperts', 0) or 0)
+    self.NetDef_FFNMoETopK = int(config_net_def.get('FFNMoETopK', 2))
+    self.NetDef_FFNMoEAuxWeight = float(config_net_def.get('FFNMoEAuxWeight', 0.01))
+    self.NetDef_FFNMoELayers = []
+    def _moe_refuse(cond, what):
+      if cond:
+        raise ValueError(f'FFNMoE: {what}')
+    if self.NetDef_FFNMoEExperts == 0:
+      _stray_moe = [k for k in _moe_keys[1:] if k in config_net_def]
+      _moe_refuse(bool(_stray_moe), f'{", ".join(_stray_moe)} set but FFNMoEExperts is 0 (silent no-op refused)')
+    else:
+      from ffn_moe import resolve_moe_layers
+      _E, _k = self.NetDef_FFNMoEExperts, self.NetDef_FFNMoETopK
+      _moe_refuse(_E < 1, f'FFNMoEExperts must be >= 0, got {_E}')
+      _moe_refuse(_E < 2, 'FFNMoEExperts 1 is a dense FFN with a router (use >= 2)')
+      _moe_refuse(not 1 <= _k <= _E, f'FFNMoETopK must be in [1, FFNMoEExperts={_E}], got {_k}')
+      _moe_refuse(int(self.NetDef_LoopCount) != 1, f'needs LoopCount 1 (got {self.NetDef_LoopCount})')
+      _moe_refuse(int(self.NetDef_NBTInnerLayers) > 0, f'needs a plain trunk (NBTInnerLayers 0, got {self.NetDef_NBTInnerLayers})')
+      _moe_refuse(float(self.NetDef_FFNMultiplier or 0) <= 0, 'needs an FFN (FFNMultiplier > 0)')
+      _moe_refuse(int(self.NetDef_SoftMoE_NumExperts or 0) > 0, 'does not combine with SoftMoEConfig')
+      _moe_refuse(int(config_net_def.get('FFNUseGlobalEveryNLayers', 0) or 0) > 0, 'does not combine with FFNUseGlobalEveryNLayers')
+      _moe_refuse(not self.NetDef_FFNMoEAuxWeight >= 0, f'FFNMoEAuxWeight must be >= 0, got {self.NetDef_FFNMoEAuxWeight}')
+      _moe_hidden = int(round(float(self.NetDef_FFNMultiplier) * int(self.NetDef_ModelDim) / _k))
+      _moe_refuse(_moe_hidden < 1, f'expert hidden width round(FFNMultiplier * ModelDim / TopK) = {_moe_hidden} < 1')
+      try:
+        self.NetDef_FFNMoELayers = resolve_moe_layers(config_net_def.get('FFNMoELayers', 'alternate'), int(self.NetDef_NumLayers))
+      except ValueError as e:
+        raise ValueError(f'FFNMoE: {e}') from None
+
+    # Side registers (side_registers.py, 2026-11-28; all off by default): R global register vectors OUTSIDE the 64 x 64
+    # square attention. After each selected layer: registers read the squares (R x 64 cross-attention + register FFN),
+    # squares read the registers (64 x R cross-attention, zero-init output projection: identity at init).
+    #   SideRegisters        R (0 = off; then no other SideRegister* key may be set)
+    #   SideRegisterLayers   'all' (default) or a list of layer indices
+    #   SideRegisterDim      register width (0 = ModelDim); divisible by 4 (the cross-attention heads)
+    #   SideRegisterToValue  (default true) the final registers, normed and flattened, into the value family's hidden
+    #                        pre-activation through zero-init projections (value, value2, the HL-Gauss head)
+    # Flat trunks only: LoopCount 1, NBTInnerLayers 0, BT6Hybrid only with BT6NativeLayers.
+    _sr_keys = ('SideRegisters', 'SideRegisterLayers', 'SideRegisterDim', 'SideRegisterToValue')
+    self.NetDef_SideRegisters = int(config_net_def.get('SideRegisters', 0) or 0)
+    self.NetDef_SideRegisterLayers = []
+    self.NetDef_SideRegisterDim = 0
+    self.NetDef_SideRegisterToValue = False
+    def _sr_refuse(cond, what):
+      if cond:
+        raise ValueError(f'SideRegisters: {what}')
+    if self.NetDef_SideRegisters == 0:
+      _stray_sr = [k for k in _sr_keys[1:] if k in config_net_def]
+      _sr_refuse(bool(_stray_sr), f'{", ".join(_stray_sr)} set but SideRegisters is 0 (silent no-op refused)')
+    else:
+      _nl_sr = int(self.NetDef_NumLayers)
+      _sr_refuse(not 1 <= self.NetDef_SideRegisters <= 64, f'SideRegisters must be in [0, 64], got {self.NetDef_SideRegisters}')
+      _srl = config_net_def.get('SideRegisterLayers', 'all')
+      if isinstance(_srl, str):
+        _sr_refuse(_srl != 'all', f"SideRegisterLayers must be 'all' or a list of layer indices, got {_srl!r}")
+        self.NetDef_SideRegisterLayers = list(range(_nl_sr))
+      else:
+        _sr_refuse(not isinstance(_srl, (list, tuple)) or not _srl, f"SideRegisterLayers must be 'all' or a non-empty list, got {_srl!r}")
+        _sr_refuse(any(isinstance(t, bool) or not isinstance(t, int) for t in _srl), f'SideRegisterLayers: integer indices, got {_srl!r}')
+        _sr_refuse(len(set(_srl)) != len(_srl) or any(not 0 <= t < _nl_sr for t in _srl),
+                   f'SideRegisterLayers {_srl}: distinct layer indices in 0..NumLayers-1 ({_nl_sr - 1})')
+        self.NetDef_SideRegisterLayers = sorted(int(t) for t in _srl)
+      _srd = config_net_def.get('SideRegisterDim', 0)
+      _sr_refuse(isinstance(_srd, bool) or not isinstance(_srd, int) or _srd < 0, f'SideRegisterDim must be an int >= 0, got {_srd!r}')
+      self.NetDef_SideRegisterDim = int(_srd) or int(self.NetDef_ModelDim)
+      _sr_refuse(self.NetDef_SideRegisterDim % 4 != 0, f'SideRegisterDim {self.NetDef_SideRegisterDim} must be divisible by 4 (heads)')
+      _srv = config_net_def.get('SideRegisterToValue', True)
+      _sr_refuse(not isinstance(_srv, bool), f'SideRegisterToValue must be true or false, got {_srv!r}')
+      self.NetDef_SideRegisterToValue = bool(_srv)
+      _bt6_sr = bool(config_net_def.get('BT6Hybrid', False))
+      for _cond, _what in (
+          (int(self.NetDef_LoopCount) != 1, f'needs LoopCount 1 (got {self.NetDef_LoopCount})'),
+          (int(self.NetDef_NBTInnerLayers) > 0, f'needs a flat trunk (NBTInnerLayers 0, got {self.NetDef_NBTInnerLayers})'),
+          (_bt6_sr and not bool(config_net_def.get('BT6NativeLayers', False)), 'BT6Hybrid needs BT6NativeLayers (flat BT6 trunk)'),
+          (int(self.NetDef_PieceTokens) > 0, 'does not combine with PieceTokens'),
+          (int(self.NetDef_RegisterTokens) > 0, 'does not combine with RegisterTokens (in-sequence registers)'),
+          (bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)'),
+          (bool(config_net_def.get('DenseFormer', False)), 'does not combine with DenseFormer'),
+          (int(self.NetDef_NBTHyperConn) > 0, 'does not combine with NBTHyperConn'),
+          (bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences'),
+          (self.NetDef_SideRegisterToValue and bool(self.NetDef_ValueHeadFry),
+           'SideRegisterToValue is not wired into ValueHeadFry (set SideRegisterToValue false)')):
+        _sr_refuse(_cond, _what)
+
+    # One-move lookahead in the graph (lookahead.py, 2026-11-28; all off by default): the move-token decoder's top-K
+    # moves, their afterstates built from the final square states, a light shared-weight trunk over the K afterstates,
+    # zero-init feedback into the policy (per candidate logit) and the value family's hidden pre-activation.
+    #   Lookahead          true / false (false: no other Lookahead* key may be set)
+    #   LookaheadK         candidates (default 4), 1..min(32, MoveTokenMax)
+    #   LookaheadLayers    light trunk depth (default 4), 1..12
+    #   LookaheadDim       light trunk width D' (0 = ModelDim); a multiple of the trunk's head width ModelDim / NumHeads
+    #   LookaheadToValue   (default true) the child summary into the value family through zero-init projections
+    # Needs the move-token decoder; flat trunks only (NBTInnerLayers 0, BT6Hybrid only with BT6NativeLayers), LoopCount 1.
+    _la_keys = ('Lookahead', 'LookaheadK', 'LookaheadLayers', 'LookaheadDim', 'LookaheadToValue')
+    def _la_refuse(cond, what):
+      if cond:
+        raise ValueError(f'Lookahead: {what}')
+    _la_on = config_net_def.get('Lookahead', False)
+    _la_refuse(not isinstance(_la_on, bool), f'Lookahead must be true or false, got {_la_on!r}')
+    self.NetDef_Lookahead = bool(_la_on)
+    self.NetDef_LookaheadK = 0
+    self.NetDef_LookaheadLayers = 0
+    self.NetDef_LookaheadDim = 0
+    self.NetDef_LookaheadToValue = False
+    if not self.NetDef_Lookahead:
+      _stray_la = [k for k in _la_keys[1:] if k in config_net_def]
+      _la_refuse(bool(_stray_la), f'{", ".join(_stray_la)} set but Lookahead is false (silent no-op refused)')
+    else:
+      def _la_int(key, default):
+        v = config_net_def.get(key, default)
+        _la_refuse(isinstance(v, bool) or not isinstance(v, int), f'{key} must be an integer, got {v!r}')
+        return int(v)
+      _K = _la_int('LookaheadK', 4)
+      _L = _la_int('LookaheadLayers', 4)
+      _Dl = _la_int('LookaheadDim', 0)
+      _la_refuse(not 1 <= _K <= 32, f'LookaheadK must be in [1, 32], got {_K}')
+      _la_refuse(not 1 <= _L <= 12, f'LookaheadLayers must be in [1, 12], got {_L}')
+      _la_refuse(_Dl < 0, f'LookaheadDim must be >= 0, got {_Dl}')
+      _Dl = _Dl or int(self.NetDef_ModelDim)
+      _hw = int(self.NetDef_ModelDim) // int(self.NetDef_NumHeads)
+      _la_refuse(_Dl % _hw != 0, f'LookaheadDim {_Dl} must be a multiple of the head width ModelDim / NumHeads = {_hw}')
+      _ltv = config_net_def.get('LookaheadToValue', True)
+      _la_refuse(not isinstance(_ltv, bool), f'LookaheadToValue must be true or false, got {_ltv!r}')
+      self.NetDef_LookaheadK, self.NetDef_LookaheadLayers, self.NetDef_LookaheadDim = _K, _L, _Dl
+      self.NetDef_LookaheadToValue = bool(_ltv)
+      for _cond, _what in (
+          (not self.NetDef_UseMoveTokens, 'needs the move-token decoder (UseMoveTokens true): the candidates are its top-K moves'),
+          (self.NetDef_UseMoveTokens and _K > int(self.NetDef_MoveTokenMax), f'LookaheadK {_K} > MoveTokenMax {self.NetDef_MoveTokenMax}'),
+          (int(self.NetDef_LoopCount) != 1, f'needs LoopCount 1 (got {self.NetDef_LoopCount})'),
+          (int(self.NetDef_NBTInnerLayers) > 0, f'needs a flat trunk (NBTInnerLayers 0, got {self.NetDef_NBTInnerLayers})'),
+          (bool(config_net_def.get('BT6Hybrid', False)) and not bool(config_net_def.get('BT6NativeLayers', False)),
+           'BT6Hybrid needs BT6NativeLayers (flat BT6 trunk)'),
+          (self.NetDef_PolicyHeadFry, 'does not combine with PolicyHeadFry (the decoder must own the policy)'),
+          (_lora, 'does not combine with LoRA (LoRARankDivisor)'),
+          (bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences'),
+          (bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)'),
+          (self.NetDef_LookaheadToValue and self.NetDef_ValueHeadFry,
+           'LookaheadToValue is not wired into ValueHeadFry (set LookaheadToValue false)')):
+        _la_refuse(_cond, _what)
+
+    # Reply stream (reply_stream.py, 2026-11-28; all off by default): our K moves played exactly in the graph, the
+    # opponent's legal replies generated exactly, R reply tokens per move refined over the trunk squares, a soft minimum
+    # over the replies per move fed back into the policy logits and the value family (zero-init couplings).
+    #   ReplyStream         true / false (false: no other Reply* key may be set)
+    #   ReplyK              our moves expanded (default 6), 1..16; ceil(K/2) by policy, the rest forcing moves
+    #   ReplyR              replies per move (default 8), 1..32; floor(R/2) forcing replies, the rest by the scorer
+    #   ReplyLayers         reply blocks (default 3), 1..8
+    #   ReplyDim            reply token width (default 128), a multiple of 32 (head width 32)
+    #   ReplySoftMinTemp    initial soft-min temperature (default 0.1, learned), in (0.01, 10]
+    #   ReplyToValue        (default true) the resolved values into the value family through zero-init projections
+    #   ReplyMateCheck      (default true) per reply: an exact mate-in-one test of our checking moves afterwards
+    #   ReplyAuxWeight      (default 0) v of the teacher's top move -> the root value target's W - L
+    #   ReplyScorerWeight   (default 0.1) the learned reply scorer's distillation loss; 0 = no learned scorer (the
+    #                       non-forcing reply slots are then taken in move-generation order)
+    # Needs the move-token decoder as the policy owner; flat trunks only, LoopCount 1; not with Lookahead.
+    _rs_keys = ('ReplyStream', 'ReplyK', 'ReplyR', 'ReplyLayers', 'ReplyDim', 'ReplySoftMinTemp', 'ReplyToValue',
+                'ReplyMateCheck', 'ReplyAuxWeight', 'ReplyScorerWeight')
+    def _rs_refuse(cond, what):
+      if cond:
+        raise ValueError(f'ReplyStream: {what}')
+    _rs_on = config_net_def.get('ReplyStream', False)
+    _rs_refuse(not isinstance(_rs_on, bool), f'ReplyStream must be true or false, got {_rs_on!r}')
+    self.NetDef_ReplyStream = bool(_rs_on)
+    self.NetDef_ReplyK = self.NetDef_ReplyR = self.NetDef_ReplyLayers = self.NetDef_ReplyDim = 0
+    self.NetDef_ReplySoftMinTemp = 0.0
+    self.NetDef_ReplyToValue = self.NetDef_ReplyMateCheck = False
+    self.NetDef_ReplyAuxWeight = self.NetDef_ReplyScorerWeight = 0.0
+    if not self.NetDef_ReplyStream:
+      _stray_rs = [k for k in _rs_keys[1:] if k in config_net_def]
+      _rs_refuse(bool(_stray_rs), f'{", ".join(_stray_rs)} set but ReplyStream is false (silent no-op refused)')
+    else:
+      def _rs_int(key, default, lo, hi):
+        v = config_net_def.get(key, default)
+        _rs_refuse(isinstance(v, bool) or not isinstance(v, int), f'{key} must be an integer, got {v!r}')
+        _rs_refuse(not lo <= v <= hi, f'{key} must be in [{lo}, {hi}], got {v}')
+        return int(v)
+      def _rs_float(key, default):
+        v = config_net_def.get(key, default)
+        _rs_refuse(isinstance(v, bool) or not isinstance(v, (int, float)), f'{key} must be a number, got {v!r}')
+        return float(v)
+      def _rs_bool(key, default):
+        v = config_net_def.get(key, default)
+        _rs_refuse(not isinstance(v, bool), f'{key} must be true or false, got {v!r}')
+        return bool(v)
+      self.NetDef_ReplyK = _rs_int('ReplyK', 6, 1, 16)
+      self.NetDef_ReplyR = _rs_int('ReplyR', 8, 1, 32)
+      self.NetDef_ReplyLayers = _rs_int('ReplyLayers', 3, 1, 8)
+      self.NetDef_ReplyDim = _rs_int('ReplyDim', 128, 32, 1024)
+      _rs_refuse(self.NetDef_ReplyDim % 32 != 0, f'ReplyDim must be a multiple of 32 (the head width), got {self.NetDef_ReplyDim}')
+      self.NetDef_ReplySoftMinTemp = _rs_float('ReplySoftMinTemp', 0.1)
+      _rs_refuse(not 0.01 < self.NetDef_ReplySoftMinTemp <= 10.0,
+                 f'ReplySoftMinTemp must be in (0.01, 10], got {self.NetDef_ReplySoftMinTemp}')
+      self.NetDef_ReplyToValue = _rs_bool('ReplyToValue', True)
+      self.NetDef_ReplyMateCheck = _rs_bool('ReplyMateCheck', True)
+      self.NetDef_ReplyAuxWeight = _rs_float('ReplyAuxWeight', 0.0)
+      self.NetDef_ReplyScorerWeight = _rs_float('ReplyScorerWeight', 0.1)
+      _rs_refuse(self.NetDef_ReplyAuxWeight < 0, f'ReplyAuxWeight must be >= 0, got {self.NetDef_ReplyAuxWeight}')
+      _rs_refuse(self.NetDef_ReplyScorerWeight < 0, f'ReplyScorerWeight must be >= 0, got {self.NetDef_ReplyScorerWeight}')
+      for _cond, _what in (
+          (not self.NetDef_UseMoveTokens, 'needs the move-token decoder (UseMoveTokens true): our moves are its top moves'),
+          (self.NetDef_Lookahead, 'does not combine with Lookahead (two readers of the decoder tokens; pick one)'),
+          (int(self.NetDef_LoopCount) != 1, f'needs LoopCount 1 (got {self.NetDef_LoopCount})'),
+          (int(self.NetDef_NBTInnerLayers) > 0, f'needs a flat trunk (NBTInnerLayers 0, got {self.NetDef_NBTInnerLayers})'),
+          (bool(config_net_def.get('BT6Hybrid', False)) and not bool(config_net_def.get('BT6NativeLayers', False)),
+           'BT6Hybrid needs BT6NativeLayers (flat BT6 trunk)'),
+          (self.NetDef_PolicyHeadFry, 'does not combine with PolicyHeadFry (the decoder must own the policy)'),
+          (_lora, 'does not combine with LoRA (LoRARankDivisor)'),
+          (bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences'),
+          (bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)'),
+          (self.NetDef_ReplyToValue and self.NetDef_ValueHeadFry,
+           'ReplyToValue is not wired into ValueHeadFry (set ReplyToValue false)')):
+        _rs_refuse(_cond, _what)
+
+    # Move stream in the trunk (move_stream.py, 2026-11-28; all off by default): one token per candidate move (the
+    # decoder's candidate set) born before trunk layer MoveStreamStart and refined after every later trunk layer in
+    # parallel with the squares (cross-attention to the squares, self-attention among moves, FFN, zero-init write-back
+    # into the squares); the decoder's token input gets a zero-init handover of the final stream state.
+    #   MoveStream            true / false (false: no other MoveStream* key may be set)
+    #   MoveStreamStart       first trunk layer the stream runs after (born from the state entering it); default
+    #                         NumLayers // 3; 0..NumLayers-1
+    #   MoveStreamDim         stream width (0 = MoveTokenDim); divisible by MoveStreamHeads
+    #   MoveStreamHeads       attention heads (0 / absent = MoveTokenHeads)
+    #   MoveStreamRelations   (default true) the six after-move masks (move_relations.py) as per-head terms on the
+    #                         move -> square and square -> move scores + a zero-init count table into the token input
+    #   MoveStreamWriteBack   (default true) the per-layer squares <- moves cross-attention (zero-init output)
+    # Needs the move-token decoder as the policy owner; flat trunks only (NBTInnerLayers 0, BT6Hybrid only with
+    # BT6NativeLayers), LoopCount 1.
+    _ms_keys = ('MoveStream', 'MoveStreamStart', 'MoveStreamDim', 'MoveStreamHeads', 'MoveStreamRelations',
+                'MoveStreamWriteBack')
+    def _ms_refuse(cond, what):
+      if cond:
+        raise ValueError(f'MoveStream: {what}')
+    _ms_on = config_net_def.get('MoveStream', False)
+    _ms_refuse(not isinstance(_ms_on, bool), f'MoveStream must be true or false, got {_ms_on!r}')
+    self.NetDef_MoveStream = bool(_ms_on)
+    self.NetDef_MoveStreamStart = 0
+    self.NetDef_MoveStreamDim = 0
+    self.NetDef_MoveStreamHeads = 0
+    self.NetDef_MoveStreamRelations = False
+    self.NetDef_MoveStreamWriteBack = False
+    if not self.NetDef_MoveStream:
+      _stray_ms = [k for k in _ms_keys[1:] if k in config_net_def]
+      _ms_refuse(bool(_stray_ms), f'{", ".join(_stray_ms)} set but MoveStream is false (silent no-op refused)')
+    else:
+      def _ms_int(key, default):
+        v = config_net_def.get(key, default)
+        _ms_refuse(isinstance(v, bool) or not isinstance(v, int), f'{key} must be an integer, got {v!r}')
+        return int(v)
+      def _ms_bool(key, default):
+        v = config_net_def.get(key, default)
+        _ms_refuse(not isinstance(v, bool), f'{key} must be true or false, got {v!r}')
+        return bool(v)
+      _nl_ms = int(self.NetDef_NumLayers)
+      _mss = _ms_int('MoveStreamStart', _nl_ms // 3)
+      _ms_refuse(not 0 <= _mss < _nl_ms, f'MoveStreamStart must be in [0, NumLayers - 1] = [0, {_nl_ms - 1}], got {_mss}')
+      _msd = _ms_int('MoveStreamDim', 0)
+      _ms_refuse(_msd < 0, f'MoveStreamDim must be >= 0, got {_msd}')
+      _msd = _msd or int(self.NetDef_MoveTokenDim)
+      _msh = _ms_int('MoveStreamHeads', 0)
+      _ms_refuse(_msh < 0, f'MoveStreamHeads must be >= 0, got {_msh}')
+      _msh = _msh or int(self.NetDef_MoveTokenHeads)
+      _ms_refuse(_msd % _msh != 0, f'MoveStreamDim {_msd} must be divisible by MoveStreamHeads {_msh}')
+      self.NetDef_MoveStreamStart, self.NetDef_MoveStreamDim, self.NetDef_MoveStreamHeads = _mss, _msd, _msh
+      self.NetDef_MoveStreamRelations = _ms_bool('MoveStreamRelations', True)
+      self.NetDef_MoveStreamWriteBack = _ms_bool('MoveStreamWriteBack', True)
+      for _cond, _what in (
+          (not self.NetDef_UseMoveTokens, 'needs the move-token decoder (UseMoveTokens true): the stream hands over to its tokens'),
+          (int(self.NetDef_LoopCount) != 1, f'needs LoopCount 1 (got {self.NetDef_LoopCount})'),
+          (int(self.NetDef_NBTInnerLayers) > 0, f'needs a flat trunk (NBTInnerLayers 0, got {self.NetDef_NBTInnerLayers})'),
+          (bool(config_net_def.get('BT6Hybrid', False)) and not bool(config_net_def.get('BT6NativeLayers', False)),
+           'BT6Hybrid needs BT6NativeLayers (flat BT6 trunk)'),
+          (int(self.NetDef_PieceTokens) > 0, 'does not combine with PieceTokens (the stream reads 64 squares)'),
+          (int(self.NetDef_RegisterTokens) > 0, 'does not combine with RegisterTokens (in-sequence registers)'),
+          (int(self.NetDef_NBTHyperConn) > 0, 'does not combine with NBTHyperConn'),
+          (bool(config_net_def.get('DenseFormer', False)), 'does not combine with DenseFormer'),
+          (self.NetDef_PolicyHeadFry, 'does not combine with PolicyHeadFry (the decoder must own the policy)'),
+          (_lora, 'does not combine with LoRA (LoRARankDivisor)'),
+          (bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences'),
+          (bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)')):
+        _ms_refuse(_cond, _what)
+
+    # Round-2 puzzle-ladder arms (2026-11-28; all off by default, nets without the keys are unchanged).
+    #   MoveTokenKingState       (bool) every move token (own and opponent) += both kings' final square states through
+    #                            two zero-init [ModelDim, MoveTokenDim] tables (move_tokens.py; step 0 == the control)
+    #   MoveTokenKingOffsetBias  (bool) every token's slot logits += a zero-init [6 mover types, 15 x 15] table indexed
+    #                            by the to-square's offset from the enemy king
+    #   ParallelBlocks           (bool) PaLM parallel layer x + Attn(ln1 x) + FFN(ln1 x), one pre-norm per layer
+    #                            (no ln2). ARCH key: a different function from step 0, not an identity at init
+    #   ResidualOutScale         true = 1 / sqrt(2 NumLayers) (GPT-2 depth-scaled init), or a number in (0, 1]: the
+    #                            init of every trunk layer's attention W_h and FFN linear2 WEIGHTS is multiplied by it
+    #                            (after their ordinary init; biases untouched; no RNG drawn)
+    #   LayerNormScaling         (bool) the pre-norm outputs of trunk layer l (0-based) are scaled by 1 / sqrt(l + 1)
+    #                            ("The Curse of Depth", 2025). ARCH key (changes the function from step 0)
+    # The trunk keys need a flat pre-norm trunk (NBTInnerLayers 0, LoopCount 1; BT6Hybrid only with BT6NativeLayers).
+    def _r2_refuse(key, cond, what):
+      if cond:
+        raise ValueError(f'{key}: {what}')
+    def _r2_bool(key):
+      v = config_net_def.get(key, False)
+      _r2_refuse(key, not isinstance(v, bool), f'must be true or false, got {v!r}')
+      return v
+    self.NetDef_MoveTokenKingState = _r2_bool('MoveTokenKingState')
+    self.NetDef_MoveTokenKingOffsetBias = _r2_bool('MoveTokenKingOffsetBias')
+    self.NetDef_ParallelBlocks = _r2_bool('ParallelBlocks')
+    self.NetDef_LayerNormScaling = _r2_bool('LayerNormScaling')
+    _ros = config_net_def.get('ResidualOutScale', False)
+    if isinstance(_ros, bool):
+      self.NetDef_ResidualOutScale = (1.0 / math.sqrt(2.0 * int(self.NetDef_NumLayers))) if _ros else 0.0
+    else:
+      _r2_refuse('ResidualOutScale', not isinstance(_ros, (int, float)) or not 0.0 < float(_ros) <= 1.0,
+                 f'true / false or a multiplier in (0, 1], got {_ros!r}')
+      self.NetDef_ResidualOutScale = float(_ros)
+    for _k in ('MoveTokenKingState', 'MoveTokenKingOffsetBias'):
+      if getattr(self, 'NetDef_' + _k):
+        _r2_refuse(_k, not self.NetDef_UseMoveTokens, 'needs the move-token decoder (UseMoveTokens true) (silent no-op refused)')
+        _r2_refuse(_k, bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences')
+    _r2_trunk = [k for k in ('ParallelBlocks', 'LayerNormScaling') if getattr(self, 'NetDef_' + k)]
+    if self.NetDef_ResidualOutScale > 0:
+      _r2_trunk.append('ResidualOutScale')
+    for _k in _r2_trunk:
+      for _cond, _what in (
+          (int(self.NetDef_NBTInnerLayers) > 0, f'needs a flat trunk (NBTInnerLayers 0, got {self.NetDef_NBTInnerLayers})'),
+          (int(self.NetDef_LoopCount) != 1, f'needs LoopCount 1 (got {self.NetDef_LoopCount})'),
+          (bool(config_net_def.get('BT6Hybrid', False)) and not bool(config_net_def.get('BT6NativeLayers', False)),
+           'BT6Hybrid needs BT6NativeLayers (flat BT6 trunk)'),
+          (not bool(self.NetDef_PreNorm) and _k != 'ResidualOutScale', 'needs PreNorm true'),
+          (bool(self.NetDef_DeepNorm), 'does not combine with DeepNorm (its own residual / init scaling)'),
+          (_lora, 'does not combine with LoRA (LoRARankDivisor)'),
+          (_k != 'LayerNormScaling' and self.NetDef_FFNMoEExperts > 0, 'does not combine with FFNMoEExperts'),
+          (_k == 'ParallelBlocks' and float(self.NetDef_FFNMultiplier) <= 0, 'needs an FFN (FFNMultiplier > 0)'),
+          (_k == 'ParallelBlocks' and str(self.NetDef_SoftMoE_MoEMode) != 'None', 'does not combine with SoftMoE'),
+          (_k == 'ParallelBlocks' and bool(self.NetDef_TSB_Enabled), 'does not combine with TSBConfig'),
+          (_k == 'ParallelBlocks' and int(self.NetDef_FFNUseGlobalEveryNLayers or 0) > 0,
+           'does not combine with FFNUseGlobalEveryNLayers'),
+          (bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences')):
+        _r2_refuse(_k, _cond, _what)
+    # AttentionNorm softpick (2026-11-28 audit): the BT6NativeLayers term layers now apply it (bt6_net.attention_core);
+    # BT6's own inner layers (BT6Hybrid without BT6NativeLayers) and the Triton kernel do not -> refused, not ignored.
+    if self.NetDef_AttentionNorm == 'softpick' and bool(config_net_def.get('BT6Hybrid', False)):
+      _r2_refuse('AttentionNorm softpick', not bool(config_net_def.get('BT6NativeLayers', False)),
+                 'BT6Hybrid without BT6NativeLayers: BT6Layer attention is softmax only')
+      _r2_refuse('AttentionNorm softpick', bool(config_net_def.get('BT6FusedAttention', False)),
+                 'BT6FusedAttention: the Triton kernel is softmax only')
 
 
   def pretty_print(self):

@@ -454,6 +454,8 @@ class NestedBottleneckLayer(torch.nn.Module):
     assert (att.use_qkv and not att.use_nonlinear_attention and not att.use_diff_attention and not att.use_rope
             and not att.use_rpe and not att.use_smolgen), 'EGT readback: plain QKV inner attention only'
     inp = layer.ln1(h) if layer.pre_norm else h
+    if getattr(layer, 'ln_out_scale', 1.0) != 1.0:
+      inp = inp * layer.ln_out_scale        # LayerNormScaling (encoder_layer.py): the attention's own scaled input
     B = inp.shape[0]
     dk = att.d_k * att.attention_multiplier
     if getattr(att, 'gqa', False):

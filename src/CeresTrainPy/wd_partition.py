@@ -61,6 +61,16 @@ def norm_owned_param_names(model):
   return names
 
 
+def _lookahead_cls():
+  from lookahead import Lookahead
+  return Lookahead
+
+
+def _reply_stream_cls():
+  from reply_stream import ReplyStream
+  return ReplyStream
+
+
 def partition_weight_decay(model):
   """Returns (decay, no_decay): two sets of full parameter names covering EVERY
   parameter of `model` exactly once. Raises AssertionError otherwise."""
@@ -139,12 +149,36 @@ def partition_weight_decay(model):
               no_decay.add(fpn)
           elif fpn.endswith("register_tokens"): # learned register tokens [R, D] (RegisterTokens): embedding-like, no decay
               no_decay.add(fpn)
+          elif fpn.endswith("side_registers.init_regs"): # SideRegisters initial registers [R, d_r]: embedding-like, no decay
+              no_decay.add(fpn)
+          elif isinstance(m, _lookahead_cls()) and "." not in pn:
+              no_decay.add(fpn)  # Lookahead raw vectors (e_empty / e_arrive / e_promo) and the zero-init policy_w scalar
+          elif "reply_stream." in fpn and (".rel." in fpn or (isinstance(m, _reply_stream_cls()) and "." not in pn)):
+              # ReplyStream (reply_stream.py, 2026-11-28): the per-block relation reader tables C1 / Pq (the decoder's .mrel.
+              # class) and the module's raw parameters (zero-init policy_w, the log temperatures, the scorer's mover x victim
+              # table) -> no_decay. Its Linears (incl. the zero-init value injects) take the whitelist -> decay.
+              no_decay.add(fpn)
           elif "rc_btype" in fpn or "rc_u" in fpn or "rc_v" in fpn or "rc_w" in fpn: # ray-context bare vectors (bias-like)
               no_decay.add(fpn)
           elif "rc_W" in fpn: # ray-context projections (plain Linear weights)
               decay.add(fpn)
           elif "dual_plane" in fpn and "log_tau" in fpn:
               # P-plane soft-min temperatures: bias-like 1-D log params.
+              no_decay.add(fpn)
+          elif ("board_conv." in fpn or "ray_scan." in fpn) and fpn.endswith(".kernel"):
+              decay.add(fpn)    # BoardConv depthwise kernel [C, 1, 17] (board_mixers.py): a weight, decayed like the Linears
+          elif "move_stream." in fpn and (".rel_x." in fpn or ".rel_w." in fpn or ".mrel." in fpn or fpn.endswith("move_stream.w_edge")):
+              # MoveStream (move_stream.py, 2026-11-28): the per-block relation reader tables C1 / Pq, the zero-init count
+              # table and the zero-init edge coupling -- the classes of the decoder's .mrel. tables and w_edge -> no_decay.
+              # The stream's Linears (incl. the zero-init write-back wo and handover) take the whitelist -> decay.
+              no_decay.add(fpn)
+          elif "move_tokens." in fpn and ".mrel." in fpn:
+              # MoveTokenRelations (move_relations.py, 2026-11-28): per-block relation reader tables C1 / Pq (the class
+              # of the BT6 reader tables) and the zero-init count table -> no_decay
+              no_decay.add(fpn)
+          elif "move_tokens.early_" in fpn or fpn.endswith("move_tokens.w_ep") or "move_tokens.kanc_" in fpn:
+              # early read gain / zero-init projections, edge-policy projection, king-state tables / king-offset table
+              # (MoveTokenKingState / MoveTokenKingOffsetBias, 2026-11-28): zero-init couplings like w_edge
               no_decay.add(fpn)
           elif "move_tokens.mix_gain" in fpn:
               # 2026-09-11 trunk-layer-mix gains: zero-init per-channel gains on RMS-normalised

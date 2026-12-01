@@ -1259,7 +1259,10 @@ class DotProductAttention(torch.nn.Module):
               and not self.use_head_logit_temp and self.softmin_heads == 0 and self.softmax_agg_heads == 0
               and edge_scales is None and edge_gate is None and _graph_route is None and not self.value_residual
               and not isinstance(Q, tuple)), 'BT6NativeLayers: plain QKV attention only in a term layer'
-      H_cat, _bt6_H = self.bt6t.attend(Q, K, V, piece_relation_bias, bt6_terms[0], bt6_terms[1], bt6_terms[2])
+      # AttentionNorm (softmax / softpick) is passed on: the term layer's normalizer is this layer's (2026-11-28; before
+      # that the term path always ran softmax, so softpick was silently ignored on every term layer)
+      H_cat, _bt6_H = self.bt6t.attend(Q, K, V, piece_relation_bias, bt6_terms[0], bt6_terms[1], bt6_terms[2],
+                                       norm=self.attention_norm)
       if self.training and getattr(self, 'qk_clip_monitor', False):
         # QK-clip monitor: the logits that enter the softmax (post-door), as BT6Layer stashes them
         _mx = _bt6_H.detach().amax(dim=(0, 2, 3)).float()

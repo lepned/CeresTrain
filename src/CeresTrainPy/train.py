@@ -645,8 +645,9 @@ def Train():
   if QK_CLIP_TAU > 0:
     from dot_product_attention import DotProductAttention
     from bt6_net import BT6Layer   # the inner layers of the NBT-BT6 hybrid (same monitor / apply_qk_clip interface)
+    from move_stream import MoveStreamBlock   # 2026-12-01: the move stream's cross / self / write attentions (3 x heads)
     for _mod in model.modules():
-      if isinstance(_mod, (DotProductAttention, BT6Layer)):
+      if isinstance(_mod, (DotProductAttention, BT6Layer, MoveStreamBlock)):
         _mod.qk_clip_monitor = True
         _qk_clip_mods.append(_mod)
     if not _qk_clip_mods:
@@ -682,6 +683,11 @@ def Train():
         for _m, _n in zip(_qk_clip_mods, _qk_clip_sizes):
           _m._last_max_logit = _qk_clip_buf[_off:_off + _n].to(next(_m.parameters()).device)
           _off += _n
+    _ms_qk_mods = [(_n, _m) for _n, _m in model.named_modules() if type(_m).__name__ == 'MoveStreamBlock']
+    _ms_qk_last_log = [-10**18]
+    if _ms_qk_mods:
+      print(f'[train] QK-CLIP covers {len(_ms_qk_mods)} move-stream blocks (cross / self / write attentions); '
+            f'their max q.k logits are logged (TB ms_qk_max_*, MSQK lines)', flush=True)
     print(f'[train] QK-CLIP armed: tau={QK_CLIP_TAU}, {len(_qk_clip_mods)} attention modules '
           f'(per-head weight rescale after optimizer step)'
           + (f'; DDP: stashes MAX-reduced across {WORLD_SIZE} ranks so every replica clips identically'
@@ -795,12 +801,30 @@ def Train():
       if ('cq_abs_head.' in n or 'cq_gap_head.' in n) and (n.endswith('w_bins') or n.endswith('pos_w')): return False  # zero-init child-q readout tables (review 2026-10-07), AdamW
       if n.replace('_orig_mod.', '').startswith('egt.'): return False      # EGT edge stream (torch.compile adds _orig_mod.): zero-init readers + lookup tables (review 2026-10-07), AdamW
       if 'move_tokens.rq_head.' in n: return False   # reply-q readout [1, dk]: training-only 1-row final layer, AdamW
+      if 'move_tokens.kanc_' in n: return False  # king-state tables / king-offset logit table (2026-11-28): zero-init couplings, AdamW
+      if 'move_tokens.' in n and '.mrel.' in n: return False   # MoveTokenRelations reader tables / count table (move_relations.py): AdamW
       if 'mod_router' in n: return False         # NBT MoD router [1, D]: 1-row scorer, same class as vord, AdamW
+      if 'moe_router' in n: return False         # FFN MoE router [E, D] (ffn_moe.py): a few-row logit scorer like mod_router, AdamW
       if 'register_tokens' in n: return False    # learned register tokens [R, D]: embedding-like rows, AdamW
       if 'register_value' in n: return False     # zero-init register -> value injects: coupling class (see the decoder rule), AdamW
+      if 'side_registers.init_regs' in n: return False  # SideRegisters initial registers [R, d_r]: embedding-like rows, AdamW
+      if 'sreg_' in n: return False              # SideRegisterToValue zero-init value / value2 / HL-Gauss injects: coupling class, AdamW
+      if 'lookahead.' in n and 'lookahead.layers.' not in n: return False   # Lookahead (lookahead.py): afterstate maps, score head, zero-init feedback: AdamW
+      if _rs_no_muon(n): return False            # ReplyStream (reply_stream.py): input maps, relation tables, score head, scorer, zero-init feedback: AdamW
+      if _ms_no_muon(n): return False            # MoveStream relation tables / count table / edge coupling / zero-init handover: AdamW
       if 'head_mix' in n or 'hyper_conn' in n: return False   # NBT head-mix [G,c,c] / mHC mixing params (outer and inner): AdamW
       if 'lora' in n.lower(): return False      # low-rank adapters: orthogonalized updates unsuitable
       return True
+    def _rs_no_muon(n):
+      # ReplyStream (reply_stream.py, 2026-11-28): only the reply blocks' 2-D Linears are trunk class (Muon); the
+      # relation reader tables (C1 [H, 6] is 2-D), the token input maps, the score head, the learned reply scorer and the
+      # zero-init feedback (policy_w, value injects) go AdamW -- the Lookahead split.
+      return 'reply_stream.' in n and ('reply_stream.blocks.' not in n or '.rel.' in n)
+    def _ms_no_muon(n):
+      # MoveStream (move_stream.py, 2026-11-28): the relation reader tables (C1 [H, 6] is 2-D), the zero-init count table,
+      # the zero-init edge coupling and the zero-init handover into the decoder tokens (a coupling like v_inject): AdamW
+      return 'move_stream.' in n and ('.rel_x.' in n or '.rel_w.' in n or '.mrel.' in n or n.endswith('move_stream.w_edge')
+                                      or 'move_stream.ho.' in n)
     def _use_muon_all_non_trunk(n, p):
       # Legacy partition: Muon only for 2-D trunk params; everything else AdamW.
       # ndim == 2 (not >= 2): Muon's ctor asserts exactly-2-D, so any >=3-D
@@ -808,8 +832,25 @@ def Train():
       # to the internal AdamW group — same rule the 'final-only' scope applies.
       # The piece-token decompression (pt_decompress) is the trunk's way out to the 64 squares: trunk class, like
       # the NBT down/up projections (its zero-init out included, as NBT up). The MoD router [1, D] is a 1-row scorer: AdamW.
-      return (p.ndim == 2 and 'embedding' not in n and ('transformer_layer' in n or 'pt_decompress.' in n)
+      # BoardConv / RayScan blocks between trunk layers (board_mixers.py, 2026-11-28): trunk class, their 2-D Linears
+      # (zero-init out included, as NBT up) under Muon; the 3-D conv kernel goes AdamW by ndim.
+      # SideRegisters blocks (side_registers.py, 2026-11-28): trunk class, their 2-D Linears (zero-init write_o included,
+      # as NBT up) under Muon; the initial registers (side_registers.init_regs) and the sreg_* value injects go AdamW.
+      # Lookahead light trunk (lookahead.py, 2026-11-28): plain encoder layers, trunk class (2-D Linears under Muon); the
+      # afterstate maps, score head and zero-init feedback (policy_w, value injects) go AdamW.
+      # ReplyStream (reply_stream.py, 2026-11-28): the reply blocks' 2-D Linears are trunk class (Muon), the rest AdamW.
+      # MoveStream (move_stream.py, 2026-11-28): a parallel trunk stream, trunk class: its token input w_in and the blocks'
+      # 2-D Linears (zero-init write-back wo included, as side_registers write_o / NBT up) under Muon; the relation
+      # tables, count table, edge coupling and the zero-init handover go AdamW (_ms_no_muon).
+      return (p.ndim == 2 and 'embedding' not in n and ('transformer_layer' in n or 'pt_decompress.' in n
+                                                        or 'board_conv.' in n or 'ray_scan.' in n
+                                                        or 'side_registers.blocks.' in n
+                                                        or 'lookahead.layers.' in n
+                                                        or ('reply_stream.blocks.' in n and not _rs_no_muon(n))
+                                                        or (('move_stream.blocks.' in n or n.endswith('move_stream.w_in.weight'))
+                                                            and not _ms_no_muon(n)))
               and 'mod_router' not in n and 'head_mix' not in n and 'hyper_conn' not in n and 'lora' not in n.lower()
+              and 'moe_router' not in n  # FFN MoE router [E, D] (ffn_moe.py): logit scorer like mod_router, AdamW
               and '.tmix.' not in n      # AttnTemplates mixers (attn_templates.py): AdamW, see _use_muon_final_only
               and not _bt6_no_muon(n))
     def _use_muon_ffn_only(n, p):
@@ -821,7 +862,7 @@ def Train():
       # smolgen go to the internal AdamW group at base lr.
       # BT6 inner layers (NBT-BT6 hybrid): the GLU kernels are ffn.gate / ffn.up / ffn.down
       return (_use_muon_all_non_trunk(n, p)
-              and ('mlp.linear' in n or 'tactical_ffn' in n or _bt6_ffn(n)))
+              and ('mlp.linear' in n or 'mlp.experts.' in n or 'tactical_ffn' in n or _bt6_ffn(n)))   # mlp.experts.*: FFN MoE experts
     def _use_muon_all_non_trunk_decoder(n, p):
       # 2026-09-04 ideation T1-1: the move-token decoder BODY joins Muon. Excluded on purpose:
       # move_tokens.pol (final policy layer), v_inject/v2_inject and wb.wo (zero-init couplings:
@@ -830,6 +871,8 @@ def Train():
         return True
       if '.pm_proj' in n or '.pm_dk' in n or '.pm_dv' in n:
         return False   # post-move: zero-init proj + raw [7,dm] tables (review 2026-09-04 finding 5)
+      if '.mrel.' in n:
+        return False   # MoveTokenRelations reader tables C1 [H, 6] / Pq and the count table (move_relations.py): AdamW
       return (p.ndim == 2 and ('move_tokens.blocks.' in n or n.endswith('move_tokens.w_in.weight')
                                or 'move_tokens.wb.wq' in n or 'move_tokens.wb.wkv' in n))
     def _use_muon_fry(n, p):
@@ -837,7 +880,7 @@ def Train():
       # inside the trunk layers -- Q / K / V (or the fused qkv), the attention output projection, the FFN matrices AND
       # the template mixers (which every other scope keeps in AdamW); AdamW on everything else (embeddings, tables,
       # norm gains, biases, heads, decoder).
-      return p.ndim == 2 and 'transformer_layer' in n and 'lora' not in n.lower()
+      return p.ndim == 2 and 'transformer_layer' in n and 'lora' not in n.lower() and 'moe_router' not in n
     _SCOPE_PREDS = {'final-only': _use_muon_final_only,
                     'all-non-trunk': _use_muon_all_non_trunk,
                     'ffn-only': _use_muon_ffn_only,
@@ -2140,6 +2183,9 @@ def Train():
     _AUX_HEAD_PREFIXES = _AUX_HEAD_PREFIXES + ('hyper_conn.', 'hyper_conn_out.')
     # Mid-depth decoder policy gains (opt MidDecoderPolicyWeight, 2026-11-09): ones-init, training-only path.
     _AUX_HEAD_PREFIXES = _AUX_HEAD_PREFIXES + ('mid_dec_gain.',)
+    # MoveStream (move_stream.py, 2026-11-28): zero-init write-back and handover, so a fresh stream on a warm start
+    # reproduces the base net exactly.
+    _AUX_HEAD_PREFIXES = _AUX_HEAD_PREFIXES + ('move_stream.',)
     # CheckpointResumeAllowNewParameters (2026-11-13, resume_new_params.py): parameters that a newly enabled NBT-BT6
     # hybrid switch adds (inner-layer readers, shared smolgen) count as known-new on resume; identity at insertion.
     import resume_new_params as _rnp
@@ -2621,6 +2667,7 @@ def Train():
   
 
   _last_show_losses_pos = 0
+  _moe_log_sum, _moe_log_top1, _moe_log_n = 0.0, 0.0, 0   # FFN MoE: interval accumulators for the MOE: status line
   # One-off profiler window (config Exec ProfileSteps / ProfileStartBatch), rank 0 only. Measures where the
   # step time goes: CPU-side op dispatch vs GPU kernel time vs waiting for the dataloader.
   _prof_n = int(getattr(config, 'Exec_ProfileSteps', 0) or 0) if IS_MASTER else 0
@@ -2894,9 +2941,11 @@ def Train():
             # AFTER this block, so preserve the main-batch stashes across it.
             _sav_gate = getattr(core, '_last_gate_value', None)
             _sav_tsb = getattr(core, '_last_tsb_gates', None)
+            _sav_moe = (getattr(core, '_last_moe_aux', None), getattr(core, '_last_moe_top1', None))
             _, _mv_out, _, _, _, _, _, _, _, _, _ = model(_msq, None)
             core._last_gate_value = _sav_gate
             core._last_tsb_gates = _sav_tsb
+            core._last_moe_aux, core._last_moe_top1 = _sav_moe
             _lp_o = torch.log_softmax(value_out[_pick].float(), dim=-1)
             _lp_m = torch.log_softmax(_mv_out.float(), dim=-1)
             _p_o, _p_m = _lp_o.exp(), _lp_m.exp()
@@ -3220,6 +3269,23 @@ def Train():
         _tsb_lambda = float(os.environ.get('CERES_TSB_GATE_LAMBDA', '0.01') or 0.01)
         loss = loss + _tsb_lambda * core._last_tsb_gates.mean()
 
+      # FFN MoE (ffn_moe.py): Switch load-balancing loss, mean over the MoE layers, times FFNMoEAuxWeight. The net
+      # stashes the per-layer aux of the LAST training forward (with several boards per batch: the last board's).
+      if getattr(core, 'ffn_moe_layers', None) and getattr(core, '_last_moe_aux', None) is not None:
+        _moe_aux_mean = core._last_moe_aux.mean()
+        if core.ffn_moe_aux_weight > 0:
+          loss = loss + core.ffn_moe_aux_weight * _moe_aux_mean
+        _moe_log_sum = _moe_log_sum + _moe_aux_mean.detach()
+        _moe_log_top1 = _moe_log_top1 + core._last_moe_top1.detach()
+        _moe_log_n += 1
+        if show_losses and IS_MASTER:
+          from ffn_moe import moe_stats as _moe_stats
+          _moe_mx, _moe_ent = _moe_stats(core._last_moe_top1.detach())
+          writer.add_scalar('moe/aux_loss', float(_moe_aux_mean), num_pos)
+          for _moe_j, _moe_l in enumerate(core.ffn_moe_layers):
+            writer.add_scalar(f'moe/max_share_L{_moe_l}', float(_moe_mx[_moe_j]), num_pos)
+            writer.add_scalar(f'moe/entropy_L{_moe_l}', float(_moe_ent[_moe_j]), num_pos)
+
       # KL-divergence anchor: pull student outputs toward frozen reference outputs.
       # For BOARDS_PER_BATCH==4 we anchor only on board 1 (canonical learned target;
       # 4x cheaper, and boards 2-4 are sequence-conditioned so a single anchor suffices).
@@ -3346,6 +3412,24 @@ def Train():
           # all replicas apply the identical rescale (see the setup block). Runs on
           # every rank — it is a collective.
           _qk_clip_sync()
+        if _ms_qk_mods and num_pos - _ms_qk_last_log[0] >= 100_000:
+          _ms_qk_last_log[0] = num_pos
+          _mx = {'cross': [], 'self': [], 'write': []}
+          for _n, _m in _ms_qk_mods:
+            _v = _m._last_max_logit
+            if _v is None:
+              continue
+            _v = _v.detach().float().reshape(3, -1).amax(dim=1).tolist()
+            for _k, _x in zip(('cross', 'self', 'write'), _v):
+              _mx[_k].append((_x, _n.split('.')[-1]))
+          if all(_mx.values()):
+            _top = {_k: max(_v) for _k, _v in _mx.items()}
+            if writer is not None:
+              for _k, (_x, _b) in _top.items():
+                writer.add_scalar(f'ms_qk_max_{_k}', _x, num_pos)
+              for _x, _b in _mx['write']:
+                writer.add_scalar(f'ms_qk_write/b{_b}', _x, num_pos)
+            print(f'MSQK: {num_pos} , ' + ' , '.join(f'{_k} {_x:.2f} (b{_b})' for _k, (_x, _b) in _top.items()), flush=True)
         _clip_total = 0
         for _m in _qk_clip_mods:
           _clip_total += _m.apply_qk_clip(QK_CLIP_TAU)
@@ -3512,6 +3596,15 @@ def Train():
         print("SURV:", num_pos, ",", loss_calc.LAST_SURVIVAL_LOSS, ",", loss_calc.LAST_SURVIVAL_ACC, flush=True)
       if getattr(core, 'stvalue_weight', 0) > 0 and loss_calc.PENDING_COUNT > 0:
         print("STVAL:", num_pos, ",", loss_calc.LAST_STVALUE_LOSS, flush=True)
+      if getattr(core, 'ffn_moe_layers', None) and _moe_log_n > 0:
+        # FFN MoE: interval mean of the Switch aux (1.0 = uniform) and, per MoE layer, the top-1 max share
+        # (1/E = uniform) and the usage entropy in nats (log E = uniform)
+        from ffn_moe import moe_stats as _moe_stats
+        _moe_mx, _moe_ent = _moe_stats(_moe_log_top1 / _moe_log_n)
+        print("MOE:", num_pos, ", aux", f"{float(_moe_log_sum) / _moe_log_n:.4f}", ", max_share",
+              " ".join(f"L{l}:{float(v):.3f}" for l, v in zip(core.ffn_moe_layers, _moe_mx)), ", entropy",
+              " ".join(f"L{l}:{float(v):.3f}" for l, v in zip(core.ffn_moe_layers, _moe_ent)), flush=True)
+        _moe_log_sum, _moe_log_top1, _moe_log_n = 0.0, 0.0, 0
       loss_calc.reset_counters()
       time_last_status_update = datetime.datetime.now()
 

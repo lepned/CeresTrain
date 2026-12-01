@@ -251,6 +251,32 @@ class CeresNet(nn.Module):
     # that layer. No RNG draw (constant init), so every other tensor is unchanged.
     self.sqf_reinject_layers = list(getattr(config, 'NetDef_SquareFeaturesReinject', []) or [])
     self.sqf_reinject_gain = (nn.Parameter(torch.ones(len(self.sqf_reinject_layers))) if self.sqf_reinject_layers else None)
+    # BoardConvLayers / RayScanLayers (2026-11-28, board_mixers.py): blocks after the listed trunk layers, zero-init
+    # output projections. Built under fork_rng: their random inits draw from a forked stream, so every other tensor is
+    # initialised exactly as in the control.
+    self.board_conv = self.ray_scan = None
+    _bc_layers = list(getattr(config, 'NetDef_BoardConvLayers', []) or [])
+    _rs_layers = list(getattr(config, 'NetDef_RayScanLayers', []) or [])
+    _bm_eps = float(config.NetDef_NormEps) if getattr(config, 'NetDef_NormEps', None) is not None else 1E-6
+    if _bc_layers or _rs_layers:
+      from board_mixers import BoardConv, RayScan
+      with torch.random.fork_rng(devices=[]):
+        if _bc_layers:
+          self.board_conv = nn.ModuleDict({str(i): BoardConv(self.EMBEDDING_DIM, config.NetDef_BoardConvChannels, _bm_eps)
+                                           for i in _bc_layers})
+        if _rs_layers:
+          self.ray_scan = nn.ModuleDict({str(i): RayScan(self.EMBEDDING_DIM, config.NetDef_RayScanChannels, _bm_eps)
+                                         for i in _rs_layers})
+      if self.board_conv is not None:
+        print(f'[ceres_net] BOARD CONV after layers {_bc_layers}: {config.NetDef_BoardConvChannels} channels, depthwise '
+              f'king zone 3x3 + knight taps on the 8x8 board, SiLU, zero-init out; '
+              f'{sum(p.numel() for p in self.board_conv.parameters()):,} params')
+      if self.ray_scan is not None:
+        print(f'[ceres_net] RAY SCAN after layers {_rs_layers}: 8 directions x {config.NetDef_RayScanChannels} channels, '
+              f'gated linear scan along each ray, zero-init out; {sum(p.numel() for p in self.ray_scan.parameters()):,} params')
+    self.mt_early_layer = getattr(config, 'NetDef_MoveTokenEarlyReadLayer', None)
+    self.mt_early_layers = list(getattr(config, 'NetDef_MoveTokenEarlyReadLayers', None)
+                                or ([] if self.mt_early_layer is None else [self.mt_early_layer]))
     # PositionOutcomeFeatures / PositionOutcomeToValueHead (2026-11-27b, position_outcome.py): zero-init tables.
     self.position_outcome = None
     _po_sq = bool(getattr(config, 'NetDef_PositionOutcomeFeatures', False))
@@ -1607,6 +1633,17 @@ class CeresNet(nn.Module):
     # from the trunk (NBTInnerHeads, NBTInnerPreNorm).
     # Grouped-query attention with its own q/k width (config AttnKVHeads / AttnQKDims / AttnValueDim; plain trunk)
     _gqa_on = bool(getattr(config, 'NetDef_AttnGQA', False))
+    # Top-k routed MoE FFN (ffn_moe.py; config FFNMoE*, validated in config.py): the listed plain-trunk layers get a
+    # router + FFNMoEExperts experts of hidden round(FFNMultiplier * ModelDim / FFNMoETopK) instead of the dense FFN.
+    # Their init comes from per-layer seeds derived from the run's torch seed (the rest of the RNG stream is unchanged).
+    self.ffn_moe_experts = int(getattr(config, 'NetDef_FFNMoEExperts', 0) or 0)
+    self.ffn_moe_top_k = int(getattr(config, 'NetDef_FFNMoETopK', 2))
+    self.ffn_moe_layers = list(getattr(config, 'NetDef_FFNMoELayers', []) or []) if self.ffn_moe_experts > 0 else []
+    self.ffn_moe_aux_weight = float(getattr(config, 'NetDef_FFNMoEAuxWeight', 0.01))
+    self.ffn_moe_hidden = int(round(float(self.FFN_MULT) * self.EMBEDDING_DIM / self.ffn_moe_top_k)) if self.ffn_moe_experts else 0
+    self._last_moe_aux = None        # [n_moe] Switch aux per MoE layer (training forward only)
+    self._last_moe_top1 = None       # [n_moe, E] detached top-1 shares (training forward only)
+    _moe_seed_base = int(torch.initial_seed())
     _gqa_qk = getattr(config, 'NetDef_AttnQKDims', 0)
     def _fry_layer_kwargs(i):
       kw = {}
@@ -1619,6 +1656,14 @@ class CeresNet(nn.Module):
         kw.update(extra_tokens=self.fry_extra)
       if bool(getattr(config, 'NetDef_FFNNoBias', False)):
         kw.update(ffn_bias=False)
+      if i in self.ffn_moe_layers:
+        kw.update(moe_experts=self.ffn_moe_experts, moe_top_k=self.ffn_moe_top_k, moe_expert_hidden=self.ffn_moe_hidden,
+                  moe_init_seed=(_moe_seed_base * 1000003 + 0x3E0E * 4099 + i) % (2 ** 63))
+      # ParallelBlocks / LayerNormScaling (2026-11-28; flat trunk only, config.py refuses NBT): see encoder_layer.py
+      if bool(getattr(config, 'NetDef_ParallelBlocks', False)):
+        kw.update(parallel=True)
+      if bool(getattr(config, 'NetDef_LayerNormScaling', False)):
+        kw.update(ln_out_scale=1.0 / math.sqrt(i + 1))
       return kw
     def _make_encoder_layer(i, hidden, num_layers, num_heads=None, pre_norm=None, smolgen_off=False):
       # smolgen_off: NBT inner layers under NBTSharedSmolgen get the block's bias instead of their own generator.
@@ -1833,6 +1878,33 @@ class CeresNet(nn.Module):
       assert not int(getattr(config, 'NetDef_NBTMoDCapacity', 0) or 0), 'NBTMoDCapacity needs an NBT trunk'
       self.transformer_layer = torch.nn.Sequential(
          *[_make_encoder_layer(i, self.EMBEDDING_DIM, self.NUM_LAYERS) for i in range(self.NUM_DISTINCT_LAYERS)])
+      if bool(getattr(config, 'NetDef_ParallelBlocks', False)):
+        print(f'[ceres_net] PARALLEL BLOCKS: every trunk layer is x + Attn(ln1 x) + FFN(ln1 x) (one shared pre-norm, '
+              f'no ln2: -{self.NUM_DISTINCT_LAYERS * self.EMBEDDING_DIM:,} params vs the serial layer)')
+      if bool(getattr(config, 'NetDef_LayerNormScaling', False)):
+        print(f'[ceres_net] LAYERNORM SCALING: the pre-norm outputs of trunk layer l are scaled by 1/sqrt(l + 1) '
+              f'(layer 0: 1, layer {self.NUM_DISTINCT_LAYERS - 1}: {1.0 / math.sqrt(self.NUM_DISTINCT_LAYERS):.4f}); no parameters')
+      _ros = float(getattr(config, 'NetDef_ResidualOutScale', 0.0) or 0.0)
+      if _ros > 0.0:
+        # ResidualOutScale (2026-11-28, GPT-2 style depth-scaled init): the residual-branch OUTPUT projections of every
+        # trunk layer -- attention W_h and the FFN down projection mlp.linear2 -- are multiplied in place by _ros after
+        # their ordinary init (weights only; biases untouched). No RNG is drawn, so every tensor of the net, these
+        # included up to the factor, is the control's. Under Muon the init scale matters mainly early: the update of a
+        # matrix is orthogonalised (spectral size set by the LR, not by |W|), so after enough steps |W| is set by
+        # LR / weight decay, whatever the init.
+        with torch.no_grad():
+          for _l in self.transformer_layer:
+            for _lin in (_l.attention.W_h, _l.mlp.linear2):
+              assert isinstance(_lin, nn.Linear), f'ResidualOutScale: {type(_lin).__name__} is not a plain Linear (LoRA?)'
+              _lin.weight.mul_(_ros)
+        print(f'[ceres_net] RESIDUAL OUT SCALE: attention W_h and FFN linear2 weights of all {self.NUM_DISTINCT_LAYERS} '
+              f'trunk layers x {_ros:.6f} at init (no RNG drawn)')
+      if self.ffn_moe_layers:
+        _n_moe = sum(p.numel() for i in self.ffn_moe_layers for p in self.transformer_layer[i].mlp.parameters())
+        print(f'[ceres_net] FFN MoE: layers {self.ffn_moe_layers} route each token to top-{self.ffn_moe_top_k} of '
+              f'{self.ffn_moe_experts} {config.NetDef_FFNActivationType} experts (hidden {self.ffn_moe_hidden} each, router '
+              f'{self.EMBEDDING_DIM} -> {self.ffn_moe_experts} no bias, top-k weights renormalised; all experts computed '
+              f'densely, sparse gate); {_n_moe:,} params in the MoE layers; Switch aux weight {self.ffn_moe_aux_weight}')
       _n_tpl = int(getattr(config, 'NetDef_AttnTemplates', 0) or 0)
       if _n_tpl:
         # AttnTemplates on the plain encoder trunk (Fry's own form): one mixer per (distinct) encoder layer on its
@@ -1941,6 +2013,41 @@ class CeresNet(nn.Module):
       _n_rv = sum(m.weight.numel() for m in (self.register_value_inject, self.register_value2_inject) if m is not None)
       print(f'[ceres_net] REGISTER TOKENS: {_R} learned tokens in the trunk (smolgen bias 0 on their rows/columns), '
             f'dropped before the heads; value read {"ON (zero-init inject, " + format(_n_rv, ",") + " params)" if _n_rv else "off"}')
+
+    # Side registers (config SideRegisters, side_registers.py): global registers OUTSIDE the square attention, read /
+    # written by small cross-attentions after the selected layers (zero-init write). Built in a forked RNG stream, so
+    # every other parameter initialises exactly as without them; the forked stream follows the run's torch seed.
+    self.side_registers = None
+    self.sreg_out_norm = self.sreg_value_inject = self.sreg_value2_inject = self.sreg_hlg_inject = None
+    _SR = int(getattr(config, 'NetDef_SideRegisters', 0) or 0)
+    if _SR:
+      assert self.LOOP_COUNT == 1 and self.NBT_INNER_LAYERS == 0 and not self.denseformer and not self.num_registers, \
+        'SideRegisters: flat trunk, LoopCount 1, no DenseFormer / RegisterTokens'
+      assert self.bt6h is None or (self.bt6_native and self.bt6_flat), 'SideRegisters: BT6Hybrid needs BT6NativeLayers'
+      from side_registers import SideRegisters
+      _srd = int(config.NetDef_SideRegisterDim)
+      _sr_hm = config.NetDef_HeadWidthMultiplier
+      with torch.random.fork_rng(devices=[]):
+        self.side_registers = SideRegisters(self.EMBEDDING_DIM, _SR, _srd, config.NetDef_SideRegisterLayers, EPS)
+        if config.NetDef_SideRegisterToValue:
+          self.sreg_out_norm = RMSNorm(_srd, EPS)
+          self.sreg_value_inject = nn.Linear(_SR * _srd, 64 * _sr_hm, bias=False)
+          nn.init.zeros_(self.sreg_value_inject.weight)
+          if self.value2_loss_weight > 0:
+            self.sreg_value2_inject = nn.Linear(_SR * _srd, 64 * _sr_hm, bias=False)
+            nn.init.zeros_(self.sreg_value2_inject.weight)
+          if self.hlg_weight > 0 and not self.hlg_serve:
+            # training-only HL-Gauss head (the served one reads the value head's inject, see forward)
+            assert not self.hlg_fry, 'SideRegisterToValue: not wired into ValueHeadFry'
+            self.sreg_hlg_inject = nn.Linear(_SR * _srd, 64 * _sr_hm, bias=False)
+            nn.init.zeros_(self.sreg_hlg_inject.weight)
+      assert not self.hlg_fry or not config.NetDef_SideRegisterToValue, 'SideRegisterToValue: not wired into ValueHeadFry'
+      _n_sr = sum(p.numel() for p in self.side_registers.parameters())
+      _n_srv = sum(p.numel() for m in (self.sreg_out_norm, self.sreg_value_inject, self.sreg_value2_inject, self.sreg_hlg_inject)
+                   if m is not None for p in m.parameters())
+      print(f'[ceres_net] SIDE REGISTERS: {_SR} x {_srd} registers outside the square attention, read / write blocks after '
+            f'layers {config.NetDef_SideRegisterLayers} (4 heads, zero-init write); {_n_sr:,} params; value read '
+            + (f'ON (zero-init injects, {_n_srv:,} params)' if _n_srv else 'off'))
 
     # NBT value residual / head mixing (config NBTValueResidual / NBTHeadMix; dot_product_attention.enable_*): enabled on
     # the inner attention layers after construction. RNG-free inits (ones / identity): every other parameter is unchanged.
@@ -2308,7 +2415,30 @@ class CeresNet(nn.Module):
           expected_value=_mt_ev, square_update=_mt_su, trunk_mix=len(_mt_mix), rel_bias=_mt_rel,
           gives_check=bool(getattr(config, 'NetDef_MoveTokenGivesCheck', False)),
           minimax=self.mt_minimax, action_head=self.mt_action, reply_sup=self.mt_reply,
-          edge_dim=_mt_edge_dim)
+          edge_dim=_mt_edge_dim,
+          early_read=len(self.mt_early_layers),
+          edge_policy=bool(getattr(config, 'NetDef_EdgePolicyLogits', False)),
+          king_state=bool(getattr(config, 'NetDef_MoveTokenKingState', False)),
+          king_offset_bias=bool(getattr(config, 'NetDef_MoveTokenKingOffsetBias', False)),
+          relations=bool(getattr(config, 'NetDef_MoveTokenRelations', False)),
+          relations_counts=bool(getattr(config, 'NetDef_MoveTokenRelationsCounts', True)),
+          relations_site=str(getattr(config, 'NetDef_MoveTokenRelationsSite', 'auto') or 'auto'),
+          relations_blocks=getattr(config, 'NetDef_MoveTokenRelationsBlocks', None))
+      if self.move_tokens.mrel is not None:
+        _mr_n = sum(p.numel() for n, p in self.move_tokens.named_parameters() if '.mrel.' in n or n.startswith('mrel.'))
+        _mr_s = [(i, b.mrel_site) for i, b in enumerate(self.move_tokens.blocks) if getattr(b, 'mrel', None) is not None]
+        print(f'[ceres_net] MOVE-TOKEN RELATIONS (post-move masks, move_relations.py): terms on blocks {_mr_s}, counts '
+              f'{self.move_tokens.mrel.counts}; {_mr_n:,} zero-init params')
+      if self.move_tokens.king_state or self.move_tokens.king_offset_bias:
+        print(f'[ceres_net] MOVE-TOKEN KING STATE {self.move_tokens.king_state} / KING OFFSET BIAS '
+              f'{self.move_tokens.king_offset_bias}: '
+              f'{sum(p.numel() for n, p in self.move_tokens.named_parameters() if n.startswith("kanc_")):,} zero-init params')
+      if self.move_tokens.early_read:
+        print(f'[ceres_net] MOVE-TOKEN EARLY READ: the decoder also reads the trunk state after layer(s) {self.mt_early_layers} '
+              f'(rms): zero-init per-channel gain into its square memory + zero-init from / to projections into the token '
+              f'input; {sum(p.numel() for n, p in self.move_tokens.named_parameters() if n.startswith("early_")):,} params')
+      if self.move_tokens.edge_policy:
+        print(f'[ceres_net] EDGE POLICY LOGITS: token slot logits += rms(edge[from, to]) . w, zero-init [{_mt_edge_dim}, 1]')
       if _mt_ev:
         # ev [B] -> WDL logits through a zero-init 3-vector: exact step-0 no-op; the value
         # target then teaches both the direction and (through w_ev) the per-token scalars.
@@ -2335,6 +2465,96 @@ class CeresNet(nn.Module):
             f'REPLY supervision of opponent keys {("ON ce w=%g rq w=%g (head 0, last block)" % (self.mt_rep_w, self.mt_repq_w)) if self.mt_reply else "off"}; '
             f'absent-move floor {-30.0}')
 
+    # LOOKAHEAD (config Lookahead, lookahead.py): the decoder's top-K moves, their afterstates from the final square
+    # states, a light shared-weight trunk over the K afterstates, zero-init feedback into policy and value. Built after
+    # the decoder in a forked RNG stream (follows the run's seed): every other parameter initialises as without it.
+    self.lookahead = None
+    if bool(getattr(config, 'NetDef_Lookahead', False)):
+      assert self.use_move_tokens, 'Lookahead: needs the move-token decoder'
+      assert self.LOOP_COUNT == 1 and self.NBT_INNER_LAYERS == 0, 'Lookahead: flat trunk, LoopCount 1'
+      assert self.bt6h is None or (self.bt6_native and self.bt6_flat and self.bt6h.policy is None), \
+        'Lookahead: BT6Hybrid needs BT6NativeLayers and the decoder as policy owner'
+      assert self.fry_policy is None and self.policy_head_form == 'mlp', 'Lookahead: the decoder must own the policy'
+      assert not (self.hlg_fry and config.NetDef_LookaheadToValue), 'LookaheadToValue: not wired into ValueHeadFry'
+      from lookahead import Lookahead
+      _la_D = int(config.NetDef_LookaheadDim)
+      _la_heads = max(1, _la_D * self.NUM_HEADS // self.EMBEDDING_DIM)   # the main trunk's head width
+      _la_L = int(config.NetDef_LookaheadLayers)
+      def _la_layer(i):
+        return EncoderLayer('T', 64, 64, _la_L, _la_D, int(round(self.FFN_MULT * _la_D)),
+                            config.NetDef_UseQKV, config.NetDef_SoftCapCutoff, config.NetDef_UseQKNorm, _la_heads,
+                            ffn_activation_type=config.NetDef_FFNActivationType, norm_type=config.NetDef_NormType,
+                            layernorm_eps=EPS, layerNum=i, pre_norm=True)
+      with torch.random.fork_rng(devices=[]):
+        self.lookahead = Lookahead(self.EMBEDDING_DIM, self.move_tokens.dm, _la_D, int(config.NetDef_LookaheadK),
+                                   _la_layer, _la_L, 64 * HEAD_MULT, bool(config.NetDef_LookaheadToValue),
+                                   value2=self.value2_loss_weight > 0, hlg=self.hlg_weight > 0 and not self.hlg_serve,
+                                   eps=EPS)
+      print(f'[ceres_net] LOOKAHEAD: top-{config.NetDef_LookaheadK} decoder moves -> afterstates (from the final square '
+            f'states) -> {_la_L} shared plain layers at width {_la_D} ({_la_heads} heads); zero-init policy weight'
+            f'{" + value inject" if config.NetDef_LookaheadToValue else ""}; '
+            f'{sum(p.numel() for p in self.lookahead.parameters()):,} params')
+
+    # REPLY STREAM (config ReplyStream, reply_stream.py): our K moves played exactly, the opponent's legal replies, R
+    # reply tokens per move over the final square states, a soft minimum per move -> zero-init policy / value feedback.
+    # Built after the decoder in a forked RNG stream (follows the run's seed): every other parameter initialises as without it.
+    self.reply_stream = None
+    if bool(getattr(config, 'NetDef_ReplyStream', False)):
+      assert self.use_move_tokens and self.lookahead is None, 'ReplyStream: needs the move-token decoder, not with Lookahead'
+      assert self.LOOP_COUNT == 1 and self.NBT_INNER_LAYERS == 0, 'ReplyStream: flat trunk, LoopCount 1'
+      assert self.bt6h is None or (self.bt6_native and self.bt6_flat and self.bt6h.policy is None),         'ReplyStream: BT6Hybrid needs BT6NativeLayers and the decoder as policy owner'
+      assert self.fry_policy is None and self.policy_head_form == 'mlp', 'ReplyStream: the decoder must own the policy'
+      assert not (self.hlg_fry and config.NetDef_ReplyToValue), 'ReplyToValue: not wired into ValueHeadFry'
+      from reply_stream import ReplyStream
+      self.reply_aux_w = float(config.NetDef_ReplyAuxWeight)
+      self.reply_scorer_w = float(config.NetDef_ReplyScorerWeight)
+      with torch.random.fork_rng(devices=[]):
+        self.reply_stream = ReplyStream(self.EMBEDDING_DIM, self.move_tokens.dm, int(config.NetDef_ReplyDim),
+                                        int(config.NetDef_ReplyK), int(config.NetDef_ReplyR), int(config.NetDef_ReplyLayers),
+                                        config.NetDef_NormType, float(config.NetDef_ReplySoftMinTemp),
+                                        bool(config.NetDef_ReplyToValue), bool(config.NetDef_ReplyMateCheck),
+                                        self.reply_scorer_w > 0, 64 * HEAD_MULT,
+                                        value2=self.value2_loss_weight > 0, hlg=self.hlg_weight > 0 and not self.hlg_serve)
+      print(f'[ceres_net] REPLY STREAM: K={config.NetDef_ReplyK} our moves x R={config.NetDef_ReplyR} legal replies, '
+            f'{config.NetDef_ReplyLayers} reply blocks at width {config.NetDef_ReplyDim}; soft-min T0 {config.NetDef_ReplySoftMinTemp}; '
+            f'mate check {"on" if config.NetDef_ReplyMateCheck else "off"}; zero-init policy weight'
+            f'{" + value inject" if config.NetDef_ReplyToValue else ""}; aux w {self.reply_aux_w}, scorer w {self.reply_scorer_w}; '
+            f'{sum(p.numel() for p in self.reply_stream.parameters()):,} params')
+
+    # MOVE STREAM (config MoveStream, move_stream.py): candidate-move tokens born before trunk layer MoveStreamStart and
+    # refined after every later layer in parallel with the squares (zero-init write-back), handed to the decoder's token
+    # input through a zero-init projection. Built in a forked RNG stream (follows the run's seed): every other parameter
+    # initialises as without it, and step 0 equals the control exactly.
+    self.move_stream = None
+    if bool(getattr(config, 'NetDef_MoveStream', False)):
+      assert self.use_move_tokens, 'MoveStream: needs the move-token decoder'
+      assert self.LOOP_COUNT == 1 and self.NBT_INNER_LAYERS == 0 and not self.denseformer and not self.num_registers,         'MoveStream: flat trunk, LoopCount 1, no DenseFormer / RegisterTokens'
+      assert not self.piece_tokens and self.hyper_conn is None and not self.fry_extra,         'MoveStream: no PieceTokens / NBTHyperConn / FryInput'
+      assert self.bt6h is None or (self.bt6_native and self.bt6_flat and self.bt6h.policy is None),         'MoveStream: BT6Hybrid needs BT6NativeLayers and the decoder as policy owner'
+      assert self.fry_policy is None and self.policy_head_form == 'mlp', 'MoveStream: the decoder must own the policy'
+      from move_stream import MoveStream
+      _ms_edge = self.move_tokens.edge_dim if self.move_tokens.w_edge is not None else 0
+      with torch.random.fork_rng(devices=[]):
+        self.move_stream = MoveStream(self.EMBEDDING_DIM, int(config.NetDef_MoveStreamDim), int(config.NetDef_MoveStreamHeads),
+                                      int(getattr(config, 'NetDef_MoveTokenFFNMult', 2) or 2), config.NetDef_NormType,
+                                      int(config.NetDef_MoveStreamStart), self.NUM_DISTINCT_LAYERS, self.move_tokens.dm,
+                                      bool(config.NetDef_MoveStreamRelations), bool(config.NetDef_MoveStreamWriteBack),
+                                      edge_dim=_ms_edge)
+      print(f'[ceres_net] MOVE STREAM: candidate-move tokens (the decoder set, M={self.move_tokens.M}) born before layer '
+            f'{self.move_stream.start}, one block after each of layers {self.move_stream.start}..{self.NUM_DISTINCT_LAYERS - 1} '
+            f'at width {self.move_stream.ds} ({config.NetDef_MoveStreamHeads} heads); relation terms '
+            f'{"ON" if self.move_stream.relations else "off"}; square write-back {"ON (zero-init)" if self.move_stream.write_back else "off"}; '
+            f'edge input {"ON (d_e=%d)" % _ms_edge if _ms_edge else "off"}; zero-init handover into the decoder tokens; '
+            f'{sum(p.numel() for p in self.move_stream.parameters()):,} params')
+
+
+  def _board_mix(self, i, flow):
+    """BoardConvLayers / RayScanLayers: the blocks that run after trunk layer i (residual adds; none when off)."""
+    if self.board_conv is not None and str(i) in self.board_conv:
+      flow = flow + self.board_conv[str(i)](flow).to(flow.dtype)
+    if self.ray_scan is not None and str(i) in self.ray_scan:
+      flow = flow + self.ray_scan[str(i)](flow).to(flow.dtype)
+    return flow
 
   def _rpe_genphase_biases(self, emb):
     """RPE-fromEmb architected graph (see __init__): per-layer QK-rpe score biases
@@ -2629,7 +2849,8 @@ class CeresNet(nn.Module):
     # The move-token trunk-layer mix (MoveTokenTrunkMix) reads the same list: vda_states[k] is the
     # state after effective layer k (0 = post-embedding), for every LoopCount.
     _collect_states = (self.use_value_depth_attention or self.pda_mode or (self.depth_probes_enabled and self.training)
-                       or bool(self.mt_mix_layers) or (bool(self.mid_dec_blocks) and self.training))
+                       or bool(self.mt_mix_layers) or (bool(self.mid_dec_blocks) and self.training)
+                       or self.mt_early_layer is not None)
     # depth probes mean-pool each state over its tokens, so 32-token states are fine; the others index 64 squares
     assert not (pt_idx is not None and (self.use_value_depth_attention or self.pda_mode or self.mt_mix_layers)),       'PieceTokens: depth states for vda / pda / MoveTokenTrunkMix are 64-token; turn them off'
     _X = self.fry_extra     # FryInput: the metadata tokens at the end of the token axis; depth states are the 64 squares
@@ -2682,6 +2903,13 @@ class CeresNet(nn.Module):
     _skip_a = getattr(self, 'input_skip_a', None)
     _skip_e = flow if _skip_a is not None else None
     _skip0 = bool(getattr(self, 'input_skip_layer0', False))    # InputSkipLayer0 (plain trunk): layer 0 has the scalars too
+    _bm_on = self.board_conv is not None or self.ray_scan is not None
+    # SideRegisters: the register state [B, R, d_r], updated after the selected layers (side_registers.py)
+    _sreg = self.side_registers.start(flow.shape[0], flow.dtype) if self.side_registers is not None else None
+    # MoveStream: the stream state (dict, move_stream.py), born before layer move_stream.start
+    _mst = None
+    _ms = getattr(self, 'move_stream', None)
+    assert not (_bm_on and self.bt6h is not None and not self.bt6_native), 'BoardConv / RayScan: BT6Hybrid needs BT6NativeLayers'
     _bt6_E = _bt6_S = _bt6_e = None
     if self.bt6h is not None:
       # NBT-BT6 hybrid trunk (bt6_hybrid.py). E: 34 relation channels of the record (float32, no gradient); S: pair
@@ -2708,6 +2936,9 @@ class CeresNet(nn.Module):
           flow = _skip_a[i].to(flow.dtype) * flow + self.input_skip_b[i].to(flow.dtype) * _skip_e.to(flow.dtype)
         if self.sqf_reinject_gain is not None and i in self.sqf_reinject_layers:
           flow = flow + self.sqf_reinject_gain[self.sqf_reinject_layers.index(i)].to(flow.dtype) * _sqf.to(flow.dtype)
+        if _ms is not None and i == _ms.start:
+          _mst = _ms.begin(self.move_tokens, squares[:, :, 0:13].to(flow.dtype), flow,
+                           edge=_bt6_e.permute(0, 2, 3, 1) if _ms.w_edge is not None else None)
         if self.bt6_flat:
           # flat trunk: an encoder layer; only the term layers get (E, e, [e | Z0])
           _bt6_l = self.transformer_layer[i]
@@ -2725,6 +2956,12 @@ class CeresNet(nn.Module):
           _bt6_rs = None
         else:
           flow = self.transformer_layer[i](flow, bt6=(_bt6_E, _bt6_e, _bt6_rs))
+        if _sreg is not None and self.side_registers.has(i):
+          flow, _sreg = self.side_registers.step(i, flow, _sreg)
+        if _mst is not None and _ms.has(i):
+          flow, _mst = _ms.step(i, flow, _mst)
+        if _bm_on:
+          flow = self._board_mix(i, flow)
         if _collect_states:
           vda_states.append(flow)
       for i in range(0 if self.bt6_native else self.NUM_DISTINCT_LAYERS):
@@ -2763,6 +3000,9 @@ class CeresNet(nn.Module):
           flow = _skip_a[i].to(flow.dtype) * flow + self.input_skip_b[i].to(flow.dtype) * _skip_e.to(flow.dtype)
         if self.sqf_reinject_gain is not None and i in self.sqf_reinject_layers:
           flow = flow + self.sqf_reinject_gain[self.sqf_reinject_layers.index(i)].to(flow.dtype) * _sqf.to(flow.dtype)
+        if _ms is not None and i == _ms.start:
+          _mst = _ms.begin(self.move_tokens, squares[:, :, 0:13].to(flow.dtype), flow,
+                           edge=_egt_e if _ms.w_edge is not None else None)
         _prb_l = piece_relation_bias_tensor
         if rpe_gen_biases is not None:
           _prb_l = rpe_gen_biases[i] if _prb_l is None else _prb_l + rpe_gen_biases[i]
@@ -2811,6 +3051,12 @@ class CeresNet(nn.Module):
           eff_idx = loop_iter * self.NUM_DISTINCT_LAYERS + i
           all_previous_x.append(flow)
           flow = self.dwa_modules[eff_idx](all_previous_x)
+        if _sreg is not None and self.side_registers.has(i):
+          flow, _sreg = self.side_registers.step(i, flow, _sreg)
+        if _mst is not None and _ms.has(i):
+          flow, _mst = _ms.step(i, flow, _mst)
+        if _bm_on:
+          flow = self._board_mix(i, flow)
         if _collect_states:
           _st = self.hyper_conn_out(flow) if _hc is not None else flow   # mean of the streams (== the plain state at init)
           vda_states.append(_st[:, :_st.shape[1] - _R] if _R else (_st[:, :64] if _X else _st))  # post-layer (post-DWA if denseformer)
@@ -2874,6 +3120,13 @@ class CeresNet(nn.Module):
       else:
         self._last_tsb_gates = None
 
+    # FFN MoE (ffn_moe.py): gather the MoE layers' Switch aux losses / top-1 shares for train.py. Training forward only,
+    # and no attribute writes at all in eval mode (the ONNX exporter traces the eval forward).
+    if self.ffn_moe_layers and self.training:
+      _moe_mods = [self.transformer_layer[i].mlp for i in self.ffn_moe_layers]
+      self._last_moe_aux = torch.stack([m._last_aux for m in _moe_mods])
+      self._last_moe_top1 = torch.stack([m._last_top1_frac for m in _moe_mods])
+
 
     # GTAB residual add: tactical adapter contributes additively to body output,
     # gated by a learned position classifier. Adapter output is zero-init so
@@ -2889,6 +3142,7 @@ class CeresNet(nn.Module):
     # MOVE TOKENS run here, BEFORE the head front-end, so the (optional) square write-back
     # can add to `flow` ahead of headPremap; the policy/inject readout happens further down.
     _mt_out = None
+    _la_out = None   # Lookahead: (policy add, value / value2 / HL-Gauss injects)
     # Mid-depth decoder policy (training-only, see __init__). Runs BEFORE the main decoder call so the decoder's own
     # training stashes (vord / minimax / reply / action) are overwritten by the main (final-depth) call.
     if self.mid_dec_blocks and self.training:
@@ -2905,7 +3159,20 @@ class CeresNet(nn.Module):
                                  # EGT state [B, 64, 64, d_e], or the hybrid's BT6 edge state [B, d_e, 64, 64] (after
                                  # its last site) turned channels-last: row = from-square, column = to-square
                                  edge=((_egt_e if _egt_e is not None else _bt6_e.permute(0, 2, 3, 1))
-                                       if self.move_tokens.w_edge is not None else None))
+                                       if self.move_tokens.w_edge is not None else None),
+                                 **({'early': [vda_states[_l + 1] for _l in self.mt_early_layers]} if self.mt_early_layers else {}),
+                                 **({'want_tokens': True} if (self.lookahead is not None or self.reply_stream is not None) else {}),
+                                 # MoveStream: the decoder reuses the stream's candidate set and adds its handover
+                                 **({'pre': _ms.decoder_pre(_mst), 'stream_add': _ms.handover(_mst)} if _mst is not None else {}))
+      if self.lookahead is not None:
+        # LOOKAHEAD (lookahead.py): reads the decoder's square input `flow`, its logits, token set and token states
+        _la_out = self.lookahead(flow, _mt_out[0], _mt_out[3], _mt_out[4], _mt_out[8])
+        _mt_out = _mt_out[:8]
+      elif self.reply_stream is not None:
+        # REPLY STREAM (reply_stream.py): the record (piece codes, castling rights, en passant), the decoder's square
+        # input `flow`, its logits, token set and token states; same (policy add, value injects) contract as Lookahead
+        _la_out = self.reply_stream(flow, squares, _mt_out[0], _mt_out[3], _mt_out[4], _mt_out[8])
+        _mt_out = _mt_out[:8]
       if _mt_out[5] is not None:
         flow = flow + _mt_out[5].to(flow.dtype)
     if self.use_gtab:
@@ -3020,6 +3287,29 @@ class CeresNet(nn.Module):
       if self.value2_loss_weight > 0:
         _v2p = self.value2_pool_inject(_pool)
         _v2_inject = _v2p if _v2_inject is None else _v2_inject + _v2p
+
+    # SIDE REGISTERS -> value (SideRegisterToValue): the final side registers, normed and flattened, into the value
+    # family's hidden pre-activation (zero-init projections: step 0 reads nothing from them). The served HL-Gauss head
+    # reads _v_inject (so this) too; a training-only HL-Gauss head has its own projection.
+    _sreg_hlg = None
+    if self.sreg_value_inject is not None:
+      _srflat = self.sreg_out_norm(_sreg).reshape(_sreg.shape[0], -1)
+      _srv = self.sreg_value_inject(_srflat)
+      _v_inject = _srv if _v_inject is None else _v_inject + _srv
+      if self.sreg_value2_inject is not None:
+        _srv2 = self.sreg_value2_inject(_srflat)
+        _v2_inject = _srv2 if _v2_inject is None else _v2_inject + _srv2
+      if self.sreg_hlg_inject is not None:
+        _sreg_hlg = self.sreg_hlg_inject(_srflat)
+
+    # LOOKAHEAD -> value (LookaheadToValue): the child summary's zero-init injects (computed with the decoder above).
+    # The REPLY STREAM (ReplyToValue) hands its injects over in the same slot (_la_out).
+    if _la_out is not None and _la_out[1] is not None:
+      _v_inject = _la_out[1] if _v_inject is None else _v_inject + _la_out[1]
+      if _la_out[2] is not None:
+        _v2_inject = _la_out[2] if _v2_inject is None else _v2_inject + _la_out[2]
+      if _la_out[3] is not None:
+        _sreg_hlg = _la_out[3] if _sreg_hlg is None else _sreg_hlg + _la_out[3]
 
     # REGISTER TOKENS -> value (RegisterTokensToValue): the normalized final registers, flattened, into the value
     # family's hidden pre-activation (zero-init, so step 0 reads nothing from them).
@@ -3176,7 +3466,7 @@ class CeresNet(nn.Module):
 
     # HL-Gauss categorical value head (see __init__): training-only stash.
     if self.hlg_weight > 0 and self.training and not self.hlg_serve:
-      self._last_hlg_out = self.hlg_head(_fry_all if _fry_all is not None else flow) if self.hlg_fry else self.hlg_head(fS_value)
+      self._last_hlg_out = self.hlg_head(_fry_all if _fry_all is not None else flow) if self.hlg_fry else self.hlg_head(fS_value, _sreg_hlg)
 
     # Optimistic-policy aux head (see __init__): training-only stash.
     if self.opt_policy_weight > 0 and self.training:
@@ -3205,6 +3495,9 @@ class CeresNet(nn.Module):
       # set in-graph from the one-hot slice.
       _mt_pol, _mt_pool, _mt_stats, _mt_sel, _mt_valid, _, _mt_ev, _ = _mt_out   # [7] = action (read at the action slot)
       policy_out = _mt_pol.to(fS_policy.dtype)
+      if _la_out is not None:
+        # LOOKAHEAD / REPLY STREAM -> policy: + w * score on the K candidates' logits (w zero-init: exact no-op at step 0)
+        policy_out = policy_out + _la_out[0].to(policy_out.dtype)
       if self.move_tokens.value_inject_dim > 0:
         _mvi = self.move_tokens.v_inject(_mt_pool)
         _v_inject = _mvi if _v_inject is None else _v_inject + _mvi
@@ -3790,6 +4083,25 @@ class CeresNet(nn.Module):
               _qr_u, _qr_mt[0], _qr_mt[1], self.move_tokens.mv_pair_flat,
               (_qr_ci, batch['child_q'], batch['child_n']))
           _vo_log.update(_qr_log)
+
+    # REPLY STREAM losses (reply_stream.py): ReplyAuxWeight (v of the teacher's top move -> the root value target's
+    # W - L) and ReplyScorerWeight (the learned reply scorer -> the reply stage's soft-min weights). Consume-and-clear.
+    reply_aux_loss_v = 0; reply_scorer_loss_v = 0
+    if getattr(self, 'reply_stream', None) is not None and not gradient_norm_logging_mode:
+      _rs_st = self.reply_stream._last
+      if _rs_st is not None:
+        self.reply_stream._last = None
+        from reply_stream import reply_aux_loss, reply_scorer_loss
+        if self.reply_aux_w > 0:
+          reply_aux_loss_v, _rs_log = reply_aux_loss(_rs_st, policy_target, value_target)
+          _vo_log.update(_rs_log)
+          _vo_log['reply_aux_loss'] = reply_aux_loss_v.detach()
+        if self.reply_scorer_w > 0 and _rs_st['sc_logit'] is not None:
+          reply_scorer_loss_v, _rs_log = reply_scorer_loss(_rs_st)
+          _vo_log.update(_rs_log)
+          _vo_log['reply_scorer_loss'] = reply_scorer_loss_v.detach()
+        _vo_log['reply_temp'] = torch.exp(self.reply_stream.log_temp.detach().float()).squeeze()
+        _vo_log['reply_policy_w'] = self.reply_stream.policy_w.detach().float().squeeze()
 
     # REPLY SUPERVISION of the opponent keys (child table: reply move + reply q). Secondary batches: participation only.
     mt_rep_loss = 0; mt_repq_loss = 0
@@ -4400,6 +4712,8 @@ class CeresNet(nn.Module):
         + (self.mt_qreg_w * mt_qreg_loss if not isinstance(mt_qreg_loss, int) else 0)
         + (self.mt_mm_w * mt_mm_loss if not isinstance(mt_mm_loss, int) else 0)
         + (self.mt_act_w * mt_act_loss if not isinstance(mt_act_loss, int) else 0)
+        + (self.reply_aux_w * reply_aux_loss_v if not isinstance(reply_aux_loss_v, int) else 0)
+        + (self.reply_scorer_w * reply_scorer_loss_v if not isinstance(reply_scorer_loss_v, int) else 0)
         + (self.mt_rep_w * mt_rep_loss if not isinstance(mt_rep_loss, int) else 0)
         + (self.mt_repq_w * mt_repq_loss if not isinstance(mt_repq_loss, int) else 0)
         + (self.refiner_deep_sup_weight * refiner_ploss if not isinstance(refiner_ploss, int) else 0)

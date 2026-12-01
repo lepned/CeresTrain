@@ -59,8 +59,20 @@ class EncoderLayer(torch.nn.Module):
                 attention_norm : str = 'softmax',
                 pre_norm : bool = False,
                 gqa_kv_heads : int = 0, gqa_qk_dim : int = 0, gqa_v_dim : int = 0, qkv_bias : bool = False,
-                qk_norm_eps : float = 1e-6, extra_tokens : int = 0, ffn_bias : bool = None):
+                qk_norm_eps : float = 1e-6, extra_tokens : int = 0, ffn_bias : bool = None,
+                moe_experts : int = 0, moe_top_k : int = 2, moe_expert_hidden : int = 0, moe_init_seed : int = None,
+                parallel : bool = False, ln_out_scale : float = 1.0):
     super().__init__()
+    # parallel (config ParallelBlocks, 2026-11-28): PaLM-style parallel layer y = x + Attn(ln1 x) + FFN(ln1 x), ONE
+    #   shared pre-norm (ln2 is not built). Pre-norm, alpha 1, dense FFN only (config.py refuses the rest).
+    # ln_out_scale (config LayerNormScaling, 2026-11-28; "The Curse of Depth", 2025): every pre-norm output of this
+    #   layer is multiplied by this constant (1 / sqrt(layer index + 1)); 1.0 = off (no Mul in the graph). A constant
+    #   factor after the norm's own gain: foldable into the gain at export.
+    self.parallel = bool(parallel)
+    self.ln_out_scale = float(ln_out_scale)
+    assert not self.parallel or (pre_norm and alpha == 1 and ffn_hidden_size > 0 and smoe_num_experts == 0
+                                 and not tsb_enabled and moe_experts == 0),         'ParallelBlocks: pre-norm, alpha 1 (no DeepNorm), a dense FFN (no SoftMoE / TSB / FFN MoE)'
+    assert self.ln_out_scale == 1.0 or pre_norm, 'LayerNormScaling: pre-norm layers only'
 
     assert ffn_activation_type in ('ReLUSquared', 'ReLU', 'SwiGLU', 'Swish', 'Mish')
     assert norm_type in ('LayerNorm', 'RMSNorm', 'Derf', 'DyT') # None not supported
@@ -103,8 +115,8 @@ class EncoderLayer(torch.nn.Module):
     # FryInput (ceres_net): the last `extra_tokens` tokens of x are metadata tokens. They take part in the attention
     # and the FFN like any token; the per-square template bias is 0 on their rows and columns.
     self.extra_tokens = int(extra_tokens)
-    if self.ffn_hidden_size > 0:
-      self.ln2 = make_norm(norm_type, hidden_size, eps=layernorm_eps)
+    if self.ffn_hidden_size > 0 and not self.parallel:
+      self.ln2 = make_norm(norm_type, hidden_size, eps=layernorm_eps)     # (a norm draws no RNG: parallel keeps the stream)
 
     if self.dropout_rate > 0:
       self.dropout_attn = torch.nn.Dropout(self.dropout_rate)
@@ -129,6 +141,15 @@ class EncoderLayer(torch.nn.Module):
     if ffn_hidden_size > 0:
       self.mlp = MLP2Layer(model_dim=hidden_size, ffn_inner_dim=ffn_hidden_size, out_dim = hidden_size, activation_type=ffn_activation_type, norm_type=norm_type, use_global=use_global, use_te = False, layer_num=layerNum,
                            **({} if ffn_bias is None else {'bias': ffn_bias}))
+      if moe_experts > 0:
+        # Top-k routed MoE FFN (ffn_moe.py, config FFNMoE*): replaces the dense FFN. The dense FFN above is still built
+        # (and dropped) so the global RNG stream of everything after this point is the dense net's; the MoE module is
+        # built under fork_rng and initialised from its own seeded generator.
+        from ffn_moe import FFNMoE
+        assert self.moe is None and not use_global, 'FFNMoE: not with SoftMoE / FFN global'
+        with torch.random.fork_rng(devices=[]):
+          self.mlp = FFNMoE(hidden_size, moe_expert_hidden, moe_experts, moe_top_k,
+                            ffn_activation_type, norm_type, layer_num=layerNum, ffn_bias=ffn_bias, init_seed=moe_init_seed)
 
     # Tactical SwiGLU Bypass (TSB): parallel frozen-base + tactical-branch design.
     # Per-block parallel SwiGLU FFN (smaller than the SP FFN by tsb_ffn_multiplier)
@@ -176,6 +197,8 @@ class EncoderLayer(torch.nn.Module):
     # same in both. Pre-norm: y = x + Sub(norm(x)). Post-norm: y = norm(x + Sub(x)).
     if self.pre_norm:
       attn_input = self.ln1(x)
+      if self.ln_out_scale != 1.0:
+        attn_input = attn_input * self.ln_out_scale
       if self.tmix is not None:
         if self.extra_tokens:
           _nsq = attn_input.shape[1] - self.extra_tokens
@@ -200,8 +223,19 @@ class EncoderLayer(torch.nn.Module):
     else:
       out1 = self.ln1(x * self.alpha + attn_output)
 
-    if self.ffn_hidden_size > 0:
+    if self.parallel:
+      # ParallelBlocks: the FFN reads the SAME normalised input as the attention (templates do not touch attn_input)
+      mlp_output = self.mlp(attn_input)[1]
+      if film is not None:
+        mlp_output = mlp_output * (1.0 + film[0]) + film[1]
+      if self.dropout_rate > 0:
+        mlp_output = self.dropout_mlp(mlp_output)
+      self._last_tsb_gate = None
+      out2 = out1 + mlp_output
+    elif self.ffn_hidden_size > 0:
       mlp_input = self.ln2(out1) if self.pre_norm else out1
+      if self.ln_out_scale != 1.0:
+        mlp_input = mlp_input * self.ln_out_scale
 
       if self.moe and self.smoe_mode == 'ReplaceLinear':
         assert self.ffn_activation_type in ('ReLUSquared',)  # tuple, ikke streng-substring (bugfunn 2026-08-28) # SoftMoEBatchedDual currently only supports ReLUSquared

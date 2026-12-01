@@ -455,17 +455,43 @@ def _wide(dtype):
   return torch.float32 if dtype in (torch.bfloat16, torch.float16, torch.float32) else dtype
 
 
-def _core_forward(L, door, gate_logits, values, cap, out_logits, out_scale, low=False, edge=None):
+SOFTPICK_EPS = 1e-6     # dot_product_attention.Softpick's eps
+
+
+def _softpick_parts(H):
+  """Softpick (rectified softmax, arXiv 2504.20966) of H over the last dim in float32, in the stable form of
+  dot_product_attention.Softpick: with m = max(rowmax, 0) (detached; the ratio does not depend on it)
+      d = e^(H - m) - e^-m,   D = sum_j |d_j| + eps e^-m,   P = ReLU(d) / D.
+  Returns (P, e^(H - m), d, D); the backward needs e, d and D."""
+  x = H.float()
+  m = x.amax(dim=-1, keepdim=True).clamp(min=0.0).detach()
+  em = torch.exp(-m)
+  e = torch.exp(x - m)
+  d = e - em
+  D = d.abs().sum(dim=-1, keepdim=True) + SOFTPICK_EPS * em
+  return torch.relu(d) / D, e, d, D
+
+
+def _normalize(H, wide, norm):
+  """The attention normalizer over the last dim: softmax (in `wide`) or softpick (float32, cast to `wide`)."""
+  if norm == 'softpick':
+    return _softpick_parts(H)[0].to(wide)
+  return torch.softmax(H, dim=-1, dtype=wide)
+
+
+def _core_forward(L, door, gate_logits, values, cap, out_logits, out_scale, low=False, edge=None, norm='softmax'):
   """The statements of the attention core, out of place (differentiable by plain autograd). `low`: softmax and
   post-softmax gate in the dtype of L (the pair_autocast lever) instead of float32. `edge` (channels-last edge state
   [B, 64, 64, C] in the compute dtype, BT6EdgeValues): also the edge message m[b, h, i, c] = sum_j A[b, h, i, j]
-  e[b, i, j, c], returned as a fifth value."""
+  e[b, i, j, c], returned as a fifth value. `norm` (config AttentionNorm, 2026-11-28): 'softmax' or 'softpick'
+  (rectified softmax, always computed in float32; see _softpick_parts)."""
+  assert norm in ('softmax', 'softpick'), norm
   wide = L.dtype if low else _wide(L.dtype)
   H = torch.addcmul(L, L, door)                                              # (F + read) (1 + door)
   gate = torch.sigmoid(gate_logits.to(wide)) * 2.0
   if cap:
     gate = gate.clamp(max=1.0)
-  A = torch.softmax(H, dim=-1, dtype=wide) * gate                            # float32; rows no longer sum to 1
+  A = _normalize(H, wide, norm) * gate                                       # float32; rows no longer sum to 1
   Ac = A.to(values.dtype)
   attended = torch.matmul(Ac, values)                                        # A.v in the compute dtype
   m = None if edge is None else _edge_message(Ac, edge)
@@ -491,10 +517,10 @@ class _AttentionCoreFunction(torch.autograd.Function):
   that read it)."""
 
   @staticmethod
-  def forward(ctx, L, door, gate_logits, values, out_logits, cap, out_scale, low=False, edge=None):
+  def forward(ctx, L, door, gate_logits, values, out_logits, cap, out_scale, low=False, edge=None, norm='softmax'):
     values = values.contiguous()
-    out, H, gate, attended, m = _core_forward(L, door, gate_logits, values, cap, out_logits, out_scale, low, edge)
-    ctx.cap, ctx.out_scale = cap, out_scale
+    out, H, gate, attended, m = _core_forward(L, door, gate_logits, values, cap, out_logits, out_scale, low, edge, norm)
+    ctx.cap, ctx.out_scale, ctx.norm = cap, out_scale, norm
     ctx.has_out_gate, ctx.has_edge = out_logits is not None, edge is not None
     # an output nobody differentiates arrives as None in backward (not a zero tensor): H is read only by the edge
     # sites, so in every other layer backward skips the [B, heads, 64, 64] cast-and-add of a zero gradient
@@ -514,7 +540,11 @@ class _AttentionCoreFunction(torch.autograd.Function):
     d_L = d_door = d_gate_logits = d_values = d_out_logits = d_edge = None
     d_Hw = None
     if d_out is not None or d_m is not None:
-      P = torch.softmax(torch.addcmul(L, L, door), dim=-1, dtype=wide)
+      if ctx.norm == 'softpick':
+        P, sp_e, sp_d, sp_D = _softpick_parts(torch.addcmul(L, L, door))
+        P = P.to(wide)
+      else:
+        P = torch.softmax(torch.addcmul(L, L, door), dim=-1, dtype=wide)
       d_A = None
       if d_out is not None:
         if ctx.has_out_gate:
@@ -541,7 +571,13 @@ class _AttentionCoreFunction(torch.autograd.Function):
         if ctx.cap:
           d_gate_logits = d_gate_logits * (gate < 1.0)
       d_P = d_A.mul_(gate)
-      d_Hw = P.mul_(d_P - (d_P * P).sum(dim=-1, keepdim=True))               # softmax backward (P reused in place)
+      if ctx.norm == 'softpick':
+        # P_j = ReLU(d_j) / D: dL/dH_k = (e_k / D) [g_k 1(d_k > 0) - sign(d_k) sum_j g_j P_j]   (m cancels: detached)
+        gP = (d_P * P).sum(dim=-1, keepdim=True).float()
+        d_Hw = ((sp_e / sp_D) * (d_P.float() * (sp_d > 0) - torch.sign(sp_d) * gP)).to(wide)
+        del sp_e, sp_d, sp_D
+      else:
+        d_Hw = P.mul_(d_P - (d_P * P).sum(dim=-1, keepdim=True))             # softmax backward (P reused in place)
     if d_H is not None:
       d_Hw = d_H.to(wide) if d_Hw is None else d_Hw.add_(d_H.to(wide))
     if d_Hw is not None:
@@ -550,11 +586,11 @@ class _AttentionCoreFunction(torch.autograd.Function):
         d_L = torch.addcmul(d_Hl, d_Hl, door)                                # dH (1 + door)
       if ctx.needs_input_grad[1]:
         d_door = d_Hl * L
-    return d_L, d_door, d_gate_logits, d_values, d_out_logits, None, None, None, d_edge
+    return d_L, d_door, d_gate_logits, d_values, d_out_logits, None, None, None, d_edge, None
 
 
 def attention_core(L, door, gate_logits, values, cap: bool = False, out_logits=None, out_scale: float = 2.0,
-                   custom: bool | None = None, low: bool = False, edge=None):
+                   custom: bool | None = None, low: bool = False, edge=None, norm: str = 'softmax'):
   """H = L (1 + door);  A = softmax_j(H) * 2 sigmoid(gate_logits) [capped at 1 if `cap`];
   out = (A @ values) * out_scale * sigmoid(out_logits)   (the output gate; skipped when out_logits is None).
 
@@ -564,13 +600,15 @@ def attention_core(L, door, gate_logits, values, cap: bool = False, out_logits=N
   m [B, heads, 64, C] = sum_j A[., i, j] edge[., i, j, :].
   The softmax and both sigmoids are float32; A is cast to the compute dtype for A.v and the gate product (as the
   original training code does). `custom` (default: when gradients are recorded) selects the memory-saving autograd
-  function; otherwise the same statements run under plain autograd (export, eval, reference for the tests)."""
+  function; otherwise the same statements run under plain autograd (export, eval, reference for the tests).
+  `norm` 'softpick' (config AttentionNorm on the BT6NativeLayers term layers) replaces softmax_j(H) by the rectified
+  softmax ReLU(e^H - 1) / (sum |e^H - 1| + eps) (float32), in the forward and in the custom backward."""
   if custom is None:
     custom = torch.is_grad_enabled() and (L.requires_grad or door.requires_grad or values.requires_grad
                                           or (edge is not None and edge.requires_grad))
   if custom:
-    return _AttentionCoreFunction.apply(L, door, gate_logits, values, out_logits, cap, out_scale, low, edge)
-  out, H, _, _, m = _core_forward(L, door, gate_logits, values, cap, out_logits, out_scale, low, edge)
+    return _AttentionCoreFunction.apply(L, door, gate_logits, values, out_logits, cap, out_scale, low, edge, norm)
+  out, H, _, _, m = _core_forward(L, door, gate_logits, values, cap, out_logits, out_scale, low, edge, norm)
   return (out, H) if edge is None else (out, H, m)
 
 

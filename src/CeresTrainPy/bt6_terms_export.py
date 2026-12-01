@@ -114,6 +114,31 @@ def _refuse_unexported_blocks(net, who: str) -> None:
     found.append("NormEps")
   if bool(getattr(net.config, "NetDef_InputSkipLayer0", False)):
     found.append("InputSkipLayer0")
+  if getattr(net, "board_conv", None) is not None:
+    found.append("BoardConvLayers")
+  if getattr(net, "ray_scan", None) is not None:
+    found.append("RayScanLayers")
+  _mt = getattr(net, "move_tokens", None)
+  if _mt is not None and bool(getattr(_mt, "early_read", False)):
+    found.append("MoveTokenEarlyReadLayer")
+  if _mt is not None and bool(getattr(_mt, "edge_policy", False)):
+    found.append("EdgePolicyLogits")
+  if getattr(net, "ffn_moe_layers", None):
+    found.append("FFNMoEExperts")
+  # 2026-11-28 (round-2 arms): the served programs compute softmax, serial layers, unscaled norms and a decoder
+  # without king inputs
+  if str(getattr(net.config, "NetDef_AttentionNorm", "softmax")) == "softpick":
+    found.append("AttentionNorm softpick")
+  if bool(getattr(net.config, "NetDef_ParallelBlocks", False)):
+    found.append("ParallelBlocks")
+  if bool(getattr(net.config, "NetDef_LayerNormScaling", False)):
+    found.append("LayerNormScaling")
+  if _mt is not None and (bool(getattr(_mt, "king_state", False)) or bool(getattr(_mt, "king_offset_bias", False))):
+    found.append("MoveTokenKingState / MoveTokenKingOffsetBias")
+  if getattr(net, "side_registers", None) is not None:
+    found.append("SideRegisters")
+  if getattr(net, "lookahead", None) is not None:
+    found.append("Lookahead")
   if found:
     raise NotImplementedError(f"{who}: not exported: {', '.join(found)}")
 

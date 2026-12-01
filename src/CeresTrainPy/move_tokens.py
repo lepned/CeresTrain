@@ -152,7 +152,7 @@ class MoveTokenBlock(nn.Module):
     a = torch.softmax(s, dim=-1)
     return torch.matmul(a, v).transpose(1, 2).reshape(B, Tq, self.h * self.dk)
 
-  def _post_move_attn(self, h, k, v, oh_to, oh_from, mover):
+  def _post_move_attn(self, h, k, v, oh_to, oh_from, mover, mrel_R=None):
     """h [B,M,dm] normed tokens; k,v [B,64,dm]; oh_to/oh_from [B,M,64] one-hots; mover [B,M] in 1..6.
     Scores s_tj = q_t.k_j + [j==to] q_t.dk[mover_t] + [j==from] q_t.dk[0]; values likewise."""
     B, M = h.shape[0], h.shape[1]
@@ -168,13 +168,19 @@ class MoveTokenBlock(nn.Module):
     c_to = (q * dk_to).sum(-1, keepdim=True) * scale                             # [B,h,M,1]
     c_fr = (q * dk_fr).sum(-1, keepdim=True) * scale
     s = s + c_to * oh_to.unsqueeze(1).to(s.dtype) + c_fr * oh_from.unsqueeze(1).to(s.dtype)
+    if mrel_R is not None:
+      s = s + self.mrel.bias(q, mrel_R)                                          # MoveTokenRelations (move_relations.py)
     a = torch.softmax(s, dim=-1)
     a_to = (a * oh_to.unsqueeze(1).to(a.dtype)).sum(-1, keepdim=True)            # [B,h,M,1]
     a_fr = (a * oh_from.unsqueeze(1).to(a.dtype)).sum(-1, keepdim=True)
     o = torch.matmul(a, vh) + a_to * dv_to + a_fr * dv_fr                        # [B,h,M,dk]
     return o.transpose(1, 2).reshape(B, M, self.h * self.dk)
 
-  def forward(self, x, s_flow_n, key_bias, kv=None, pm=None, pm_kv=None, x_opp=None, opp_bias=None, rel=None):
+  def forward(self, x, s_flow_n, key_bias, kv=None, pm=None, pm_kv=None, x_opp=None, opp_bias=None, rel=None, mrel_R=None):
+    # mrel_R: MoveTokenRelations masks [B,M,6,64] (move_relations.py); read by this block's terms (`mrel`, set by the
+    # decoder) on the attention named by `mrel_site` ('cross' or 'post_move'); None / no terms = the plain block.
+    _mrel = getattr(self, 'mrel', None) if mrel_R is not None else None
+    _mrel_site = getattr(self, 'mrel_site', None) if _mrel is not None else None
     h = self.ln1(x)
     sb = None
     if self.rel_bias:
@@ -198,11 +204,19 @@ class MoveTokenBlock(nn.Module):
     # kv: precomputed [B,64,2dm] cross-attn keys|values (export-fused path, see
     # MoveTokenDecoder.forward); otherwise this block norms + projects the squares itself.
     k2, v2 = (self.xkv(s_flow_n) if kv is None else kv).chunk(2, dim=-1)
-    x = x + self.xproj(self._attn(self.xq(h), k2, v2, tag='cross'))
+    if _mrel_site == 'cross':
+      xq_h = self.xq(h)
+      _qh = xq_h.reshape(xq_h.shape[0], xq_h.shape[1], self.h, self.dk).transpose(1, 2)
+      if getattr(self, '_attn_scale_folded', False):
+        _qh = _qh * (self.dk ** 0.5)                   # export_folds.py scaled xq by dk^-0.5: the terms read the raw q
+      x = x + self.xproj(self._attn(xq_h, k2, v2, tag='cross', score_bias=_mrel.bias(_qh, mrel_R)))
+    else:
+      x = x + self.xproj(self._attn(self.xq(h), k2, v2, tag='cross'))
     if self.post_move:
       oh_to, oh_from, mover = pm
       k3, v3 = (self.pm_kv(s_flow_n) if pm_kv is None else pm_kv).chunk(2, dim=-1)
-      x = x + self.pm_proj(self._post_move_attn(self.ln_pm(x), k3, v3, oh_to, oh_from, mover))
+      x = x + self.pm_proj(self._post_move_attn(self.ln_pm(x), k3, v3, oh_to, oh_from, mover,
+                                                mrel_R=(mrel_R if _mrel_site == 'post_move' else None)))
     h = self.ln3(x)
     g, u = self.ffn_in(h).chunk(2, dim=-1)
     x = x + self.ffn_out(torch.nn.functional.silu(g) * u)
@@ -333,9 +347,28 @@ class MoveTokenDecoder(nn.Module):
                reply_sup: bool = False,
                rel_bias: bool = False,
                edge_dim: int = 0,
-               gives_check: bool = False):
+               gives_check: bool = False,
+               early_read: int = 0,
+               edge_policy: bool = False,
+               king_state: bool = False,
+               king_offset_bias: bool = False,
+               relations: bool = False, relations_counts: bool = True, relations_site: str = 'auto',
+               relations_blocks=None):
     super().__init__()
     self.dm, self.M = dm, max_tokens
+    # KING STATE (2026-11-28, NetDef MoveTokenKingState): every move token (own and opponent) also receives the final
+    # square states of BOTH kings, found from the one-hot planes the decoder gets (squares13 channel 6 = own king,
+    # 12 = enemy king; a plane-weighted sum of the squares, so no index op and a kingless record gives 0):
+    #   x += flow[own king] @ kanc_own + flow[enemy king] @ kanc_enemy          (two zero-init [S, dm] tables)
+    # The vector is the same for all tokens of a position; it acts through the blocks' norms / attention / FFN.
+    # KING OFFSET BIAS (NetDef MoveTokenKingOffsetBias): every token's 4 slot logits += kanc_offset[mover, offset],
+    # offset = the to-square's (rank, file) offset from the enemy king (15 x 15 = 225 cells), mover = the moving
+    # piece type (P N B R Q K); one zero-init [6, 225] table. Both: plain zeros, no RNG draw (step 0 == the control).
+    self.king_state = bool(king_state)
+    self.kanc_own = nn.Parameter(torch.zeros(s_dim, dm)) if self.king_state else None
+    self.kanc_enemy = nn.Parameter(torch.zeros(s_dim, dm)) if self.king_state else None
+    self.king_offset_bias = bool(king_offset_bias)
+    self.kanc_offset = nn.Parameter(torch.zeros(6, 225)) if self.king_offset_bias else None
     # GIVES CHECK (2026-11-27, NetDef MoveTokenGivesCheck): per token 0 none / 1 direct / 2 discovered / 3 both
     # (gives_check.py), a zero-init row of w_gc [4, dm] added to the token input (row 0 masked). No RNG draw.
     self.gives_check = bool(gives_check)
@@ -351,6 +384,28 @@ class MoveTokenDecoder(nn.Module):
     # embedding: one gather per token, zero-init (plain zeros: no RNG draw, so every other init is unchanged).
     self.edge_dim = int(edge_dim)
     self.w_edge = nn.Parameter(torch.zeros(self.edge_dim, dm)) if self.edge_dim > 0 else None
+    # EDGE POLICY LOGITS (2026-11-28, NetDef EdgePolicyLogits): each token's 4 slot logits += rms(e_final[from, to]) . w_ep,
+    # one zero-init [d_e, 1] projection (no RNG draw), so the pair state reaches the policy without passing the blocks.
+    self.edge_policy = bool(edge_policy)
+    assert not (self.edge_policy and self.w_edge is None), 'EdgePolicyLogits needs the edge input (MoveTokenEdgeInput)'
+    self.w_ep = nn.Parameter(torch.zeros(self.edge_dim, 1)) if self.edge_policy else None
+    # EARLY READ (2026-11-28, NetDef MoveTokenEarlyReadLayer): the decoder also gets an early trunk state (rms-normalised):
+    #   square memory  flow + early_gain * rms(early)            (per-channel gain, zero-init: as MoveTokenTrunkMix)
+    #   token input    x += early_from(rms(early))[from] + early_to(rms(early))[to]    (two zero-init S -> dm maps)
+    # All zero-init (no RNG draw): step 0 == the plain decoder.
+    #   2026-11-28b: several early states (MoveTokenEarlyReadLayer as a list): one gain / from / to set per state; the
+    #   first set keeps the names early_gain / early_from / early_to, the others are early_gain_<i> / early_from_<i> / ...
+    self.early_count = int(early_read)     # bool True = 1 (the one-state form, unchanged)
+    self.early_read = self.early_count > 0
+    for _i in range(self.early_count):
+      _sfx = '' if _i == 0 else f'_{_i}'
+      setattr(self, 'early_gain' + _sfx, nn.Parameter(torch.zeros(s_dim)))
+      with torch.random.fork_rng(devices=[]):    # nn.Linear's own init draws RNG: keep the global stream untouched
+        setattr(self, 'early_from' + _sfx, nn.Linear(s_dim, dm, bias=False))
+        setattr(self, 'early_to' + _sfx, nn.Linear(s_dim, dm, bias=False))
+      with torch.no_grad():
+        getattr(self, 'early_from' + _sfx).weight.zero_()
+        getattr(self, 'early_to' + _sfx).weight.zero_()
     # Relational self-attention bias (REL_NAMES): static square-pair tables (from the visibility
     # module, registered below once self.vis exists), gathered per token pair.
     self.rel_bias = bool(rel_bias)
@@ -508,6 +563,24 @@ class MoveTokenDecoder(nn.Module):
     self.blocks = nn.ModuleList([MoveTokenBlock(dm, s_dim, heads, ffn_mult, norm_type, post_move=(i in self.pm_blocks),
                                                 rel_bias=self.rel_bias)
                                  for i in range(layers)])
+    # POST-MOVE RELATIONS (2026-11-28, NetDef MoveTokenRelations, move_relations.py): six exact masks of the board after
+    # each candidate move (attacks from `to`, discovered lines through `from`, check lines, their king's flights,
+    # capturers / defenders of `to`) steer the token -> square attention of the chosen blocks as BT6 terms do
+    # (zero-init C1 + q.Pq per head and channel); site 'auto' = the block's post-move attention when it has one, else
+    # its cross-attention. relations_counts: a zero-init per-channel count table into the token input. No RNG draw.
+    self.mrel = None
+    if relations:
+      from move_relations import MoveRelations, MoveRelationTerms
+      assert relations_site in ('auto', 'cross', 'post_move'), relations_site
+      _rb = set(range(layers)) if relations_blocks is None else set(int(i) for i in relations_blocks)
+      assert _rb and all(0 <= i < layers for i in _rb), f'MoveTokenRelationsBlocks {sorted(_rb)} out of range for {layers} blocks'
+      self.mrel = MoveRelations(dm, counts=relations_counts)
+      for _i in sorted(_rb):
+        _blk = self.blocks[_i]
+        _site = ('post_move' if _blk.post_move else 'cross') if relations_site == 'auto' else relations_site
+        assert not (_site == 'post_move' and not _blk.post_move), f'MoveTokenRelationsSite post_move: block {_i} has no post-move attention'
+        _blk.mrel = MoveRelationTerms(heads, dm // heads)
+        _blk.mrel_site = _site
     self.out_ln = make_norm(norm_type, dm)
     if self.minimax:
       self.mm_v = nn.Linear(dm, 1, bias=False)
@@ -724,19 +797,59 @@ class MoveTokenDecoder(nn.Module):
     cnts = torch.stack([att_to, def_to, att_from, def_from], dim=-1) * 0.25   # [B,M,4]
     return torch.cat([mover, captured, promo.unsqueeze(-1), cnts], dim=-1)
 
-  def _edge_tokens(self, edge, sel, dt):
-    """edge [B,64,64,d_e] (EGT state after the last site), sel [B,T] pair indices (from*64+to) -> [B,T,dm]."""
+  def _edge_rows(self, edge, sel):
+    """edge [B,64,64,d_e] (EGT state after the last site), sel [B,T] pair indices (from*64+to) -> rms rows [B,T,d_e] fp32."""
     B = edge.shape[0]
     e_tok = torch.gather(edge.reshape(B, 4096, self.edge_dim), 1, sel.unsqueeze(-1).expand(-1, -1, self.edge_dim)).float()
     # contract guard: EGT already ends init/every site with an RMS norm (idempotent today), keeps w_edge's scale fixed
     # if the edge stream's output normalisation ever changes
-    e_tok = e_tok * torch.rsqrt(e_tok.pow(2).mean(-1, keepdim=True) + 1e-6)
+    return e_tok * torch.rsqrt(e_tok.pow(2).mean(-1, keepdim=True) + 1e-6)
+
+  def _edge_tokens(self, edge, sel, dt, rows=None):
+    """edge [B,64,64,d_e], sel [B,T] -> [B,T,dm]. rows: the precomputed _edge_rows (same values)."""
+    e_tok = self._edge_rows(edge, sel) if rows is None else rows
     return (e_tok.to(dt) @ self.w_edge.to(dt))
 
-  def forward(self, squares13, flow, mix_states=None, edge=None):
+  def _king_tokens(self, squares13, flow, dt):
+    """[B, 1, dm]: flow[own king] @ kanc_own + flow[enemy king] @ kanc_enemy (MoveTokenKingState)."""
+    kings = torch.stack([squares13[:, :, 6], squares13[:, :, 12]], dim=1).to(flow.dtype)    # [B, 2, 64] one-hot
+    xk = torch.matmul(kings, flow)                                                          # [B, 2, S]
+    return (xk[:, 0:1].to(dt) @ self.kanc_own.to(dt)) + (xk[:, 1:2].to(dt) @ self.kanc_enemy.to(dt))
+
+  def _king_offset_logits(self, squares13, fr, to, dt):
+    """[B, M] MoveTokenKingOffsetBias: kanc_offset[mover piece type, (to rank - king rank + 7) * 15 + to file - king
+    file + 7] with the enemy king's square from its one-hot plane (argmax; a kingless record reads square 0)."""
+    B, M = fr.shape
+    k = squares13[:, :, 12].argmax(dim=1).unsqueeze(1)                                      # [B, 1]
+    kr = torch.div(k, 8, rounding_mode='floor')
+    tr = torch.div(to, 8, rounding_mode='floor')
+    off = (tr - kr + 7) * 15 + ((to - 8 * tr) - (k - 8 * kr) + 7)                           # [B, M] in 0..224
+    mover = torch.gather(squares13[:, :, 1:7], 1, fr.unsqueeze(-1).expand(-1, -1, 6)).argmax(dim=-1)   # [B, M] 0..5
+    idx = (mover * 225 + off).reshape(-1)
+    return torch.index_select(self.kanc_offset.reshape(-1), 0, idx).reshape(B, M).to(dt)
+
+  def _early_tokens(self, early_n, fr, to, dt):
+    """early_n: list of [B,64,S] (rms-normalised early trunk states), fr / to [B,T] -> [B,T,dm]: per state, project the
+    64 squares with its own from / to maps, then gather; the contributions of the states are summed."""
+    out = None
+    for _i, _en in enumerate(early_n):
+      _sfx = '' if _i == 0 else f'_{_i}'
+      _wf, _wt = getattr(self, 'early_from' + _sfx), getattr(self, 'early_to' + _sfx)
+      S2 = _wf.weight.shape[0]
+      pf = _wf(_en).to(dt)
+      pt = _wt(_en).to(dt)
+      _o = torch.gather(pf, 1, fr.unsqueeze(-1).expand(-1, -1, S2)) + torch.gather(pt, 1, to.unsqueeze(-1).expand(-1, -1, S2))
+      out = _o if out is None else out + _o
+    return out
+
+  def forward(self, squares13, flow, mix_states=None, edge=None, early=None, want_tokens=False, pre=None, stream_add=None):
     """flow [B,64,S] (post trunk norm). Returns (policy_add [B,1858], pooled [B,pool_dim],
     stats dict, sel [B,M], valid [B,M], write_back [B,64,S] or None, ev [B] or None).
-    mix_states: list of [B,64,S] intermediate trunk states (trunk_mix of them) or None."""
+    mix_states: list of [B,64,S] intermediate trunk states (trunk_mix of them) or None.
+    want_tokens (Lookahead, lookahead.py): also return the final token states xo [B,M,dm] as a 9th element.
+    pre / stream_add (MoveStream, move_stream.py): the candidate set built by the move stream in the trunk (dict sel /
+    valid / cand / E / R) is REUSED instead of recomputed, and stream_add [B,M,dm] (the stream's zero-init handover of
+    the same tokens) is added to the token input."""
     B, S = flow.shape[0], flow.shape[2]
     if self.trunk_mix > 0:
       assert mix_states is not None and len(mix_states) == self.trunk_mix, \
@@ -745,10 +858,26 @@ class MoveTokenDecoder(nn.Module):
         st = st.to(flow.dtype)
         _r = torch.rsqrt(st.float().pow(2).mean(-1, keepdim=True) + 1e-6).to(flow.dtype)
         flow = flow + (st * _r) * g.to(flow.dtype)
-    cand, E = self.candidates(squares13)
-    score = cand.float() + (self.tie_rank.float() * (0.5 / 4096.0)).unsqueeze(0)
-    sel = torch.topk(score, self.M, dim=1).indices                          # [B,M]
-    valid = torch.gather(cand, 1, sel) > 0.5                                 # [B,M]
+    early_n = None
+    if self.early_read:
+      assert early is not None, 'MoveTokenEarlyReadLayer: the decoder needs the early trunk state'
+      _early = list(early) if isinstance(early, (list, tuple)) else [early]
+      assert len(_early) == self.early_count, f'MoveTokenEarlyReadLayer: expected {self.early_count} early states, got {len(_early)}'
+      early_n = []
+      _dt = flow.dtype
+      for _i, _e in enumerate(_early):
+        _en = _e.to(_dt)
+        _en = _en * torch.rsqrt(_en.float().pow(2).mean(-1, keepdim=True) + 1e-6).to(_dt)
+        early_n.append(_en)
+        flow = flow + _en * getattr(self, 'early_gain' + ('' if _i == 0 else f'_{_i}')).to(_dt)
+    if pre is None:
+      cand, E = self.candidates(squares13)
+      score = cand.float() + (self.tie_rank.float() * (0.5 / 4096.0)).unsqueeze(0)
+      sel = torch.topk(score, self.M, dim=1).indices                          # [B,M]
+      valid = torch.gather(cand, 1, sel) > 0.5                                 # [B,M]
+    else:
+      cand, E, sel, valid = pre['cand'], pre['E'], pre['sel'], pre['valid']   # the move stream's set (same function)
+      assert sel.shape[1] == self.M, f'MoveStream token count {sel.shape[1]} != decoder M {self.M}'
     _fused = self.export_fused and not self.training and self._fusable()
     P = None
     if _fused:
@@ -769,13 +898,31 @@ class MoveTokenDecoder(nn.Module):
       x = self._w_in_fused(P, fr, to, rest, S)                               # [B,M,dm]
     else:
       x = self.w_in(torch.cat([f_from, f_to, rest], dim=-1))                 # [B,M,dm]
+    e_rows = None
     if self.w_edge is not None:
       assert edge is not None, 'MoveTokenEdgeInput: the decoder needs the EGT edge state'
-      x = x + self._edge_tokens(edge, sel, x.dtype)
+      e_rows = self._edge_rows(edge, sel)
+      x = x + self._edge_tokens(edge, sel, x.dtype, rows=e_rows)
+    if early_n is not None:
+      x = x + self._early_tokens(early_n, fr, to, x.dtype)
     if self.w_gc is not None:
       _codes = (squares13[:, :, 0:13] * torch.arange(13, device=squares13.device, dtype=squares13.dtype)).sum(-1).round().to(torch.long)
       _gi = self.gc(_codes, fr, to)                                            # [B,M] 0..3
       x = x + F.embedding(_gi, self.w_gc).to(x.dtype) * (_gi > 0).unsqueeze(-1).to(x.dtype)
+    king_tok = None
+    if self.king_state:
+      king_tok = self._king_tokens(squares13, flow, x.dtype)                     # [B, 1, dm], broadcast over tokens
+      x = x + king_tok
+    if stream_add is not None:
+      x = x + stream_add.to(x.dtype)                                           # MoveStream handover (zero-init)
+    mrel_R = None
+    if self.mrel is not None:
+      if pre is not None and pre.get('R') is not None:
+        mrel_R = pre['R'].to(x.dtype)                                          # the stream's masks of the same tokens
+      else:
+        mrel_R = self.mrel.masks(squares13, fr, to, valid).to(x.dtype)          # [B,M,6,64] in {0,1}, no gradient
+      if self.mrel.counts:
+        x = x + self.mrel.count_embed(mrel_R, x.dtype)
     # Relations in the TOKEN-STREAM dtype (bf16 under autocast, not the fp32 residual dtype of
     # `flow`): one tensor shared by every block's bias matmul, no per-block autocast copies.
     rel = self.relations(fr, to, x.dtype) if self.rel_bias else None        # [B,M,M,NREL], computed once
@@ -800,6 +947,10 @@ class MoveTokenDecoder(nn.Module):
         x_opp = self.w_in(torch.cat([f_both_o[:, :self.M_opp], f_both_o[:, self.M_opp:], e_pair_o], dim=-1))
       if self.w_edge is not None:
         x_opp = x_opp + self._edge_tokens(edge, sel_o, x_opp.dtype)
+      if early_n is not None:
+        x_opp = x_opp + self._early_tokens(early_n, fto[..., 0], fto[..., 1], x_opp.dtype)
+      if king_tok is not None:
+        x_opp = x_opp + king_tok.to(x_opp.dtype)
       x_opp = x_opp + self.opp_side.to(flow.dtype)
       opp_bias = ((~valid_o).to(flow.dtype) * -1e4).reshape(B, 1, 1, self.M_opp)
     pm = None
@@ -827,7 +978,7 @@ class MoveTokenDecoder(nn.Module):
         if i == len(self.blocks) - 1:
           x_last_in = x
         x = blk(x, None, key_bias, kv=kvs[i], pm=pm, pm_kv=(kvs[_pm_idx[i]] if blk.post_move else None),
-                x_opp=x_opp, opp_bias=opp_bias, rel=rel)
+                x_opp=x_opp, opp_bias=opp_bias, rel=rel, mrel_R=mrel_R)
       vq_kv2 = kvs[-1] if self.value_query else None
     else:
       flow_cur = flow
@@ -836,7 +987,7 @@ class MoveTokenDecoder(nn.Module):
       for i, blk in enumerate(self.blocks):
         if i == len(self.blocks) - 1:
           x_last_in = x
-        x = blk(x, blk.ln_s(flow_cur), key_bias, pm=pm, x_opp=x_opp, opp_bias=opp_bias, rel=rel)   # each block re-norms the squares under ITS norm (review B1)
+        x = blk(x, blk.ln_s(flow_cur), key_bias, pm=pm, x_opp=x_opp, opp_bias=opp_bias, rel=rel, mrel_R=mrel_R)   # each block re-norms the squares under ITS norm (review B1)
         if self.square_update:
           flow_cur = flow_cur + self.sq_upd[i](flow_cur, x, key_bias, any_valid_early)
       vq_kv2 = None
@@ -874,6 +1025,10 @@ class MoveTokenDecoder(nn.Module):
       if self.training:
         self._last_minimax = (v_tok, r_tok)
     tok = self.pol(xo)                                                       # [B,M,4]
+    if self.w_ep is not None:
+      tok = tok + (e_rows.to(tok.dtype) @ self.w_ep.to(tok.dtype))            # [B,M,1] onto the 4 slots
+    if self.king_offset_bias:
+      tok = tok + self._king_offset_logits(squares13, fr, to, tok.dtype).unsqueeze(-1)   # onto the 4 slots
     if self.minimax:
       # alpha zero-init => identity at the switch; the readout earns its weight.
       tok = tok + (self.mm_alpha_v * v_tok + self.mm_alpha_r * r_tok).unsqueeze(-1)
@@ -969,6 +1124,8 @@ class MoveTokenDecoder(nn.Module):
       if self.training:
         stats['mt_ev_mean'] = ev.detach().mean()
         stats['mt_ev_absmean'] = ev.detach().abs().mean()
+    if want_tokens:
+      return pol, pooled, stats, sel, valid, wb, ev, act, xo
     return pol, pooled, stats, sel, valid, wb, ev, act
 
 
