@@ -169,6 +169,9 @@ class Configuration:
     self.Exec_ExportOnly = config_exec.get('ExportOnly', False)
     self.Exec_TestFlag = config_exec.get('TestFlag', False)
     self.Exec_TestValue = config_exec.get('TestValue', 0)
+    # Optional post-export command per checkpoint ONNX (serving_export.py); absent = no-op.
+    self.Exec_ServingExportCommand = config_exec.get('ServingExportCommand', None)
+    self.Exec_ServingExportTimeoutSeconds = int(config_exec.get('ServingExportTimeoutSeconds', 3600) or 3600)
 
     # Initialize class members from config_opt
     self.Opt_LoRARankDivisor = config_opt.get('LoRARankDivisor', 0)

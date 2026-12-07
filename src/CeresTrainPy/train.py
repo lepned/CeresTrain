@@ -62,6 +62,8 @@ from ceres_net import CeresNet
 from soft_moe_batched_dual import SoftMoEBatchedDual
 from multi_expert import MultiExpertLayer
 from save_model import save_model, save_checkpoint
+import save_model as _sm
+import serving_export
 
 from AdEMAMix import AdEMAMix
 from soap import SOAP
@@ -3588,7 +3590,9 @@ def Train():
       _ds_write_state(os.path.join(OUTPUTS_DIR, 'nets', 'ckpt_' + NAME + '_' + str(num_pos)), WORLD_SIZE, IS_MASTER)   # all ranks
       if IS_MASTER:
         save_checkpoint(NAME, OUTPUTS_DIR, config, model_nocompile, state, str(num_pos))
+        _sm.LAST_ONNX_PATH = None
         save_model(NAME, OUTPUTS_DIR, config, model_nocompile, state, str(num_pos), True)
+        serving_export.launch(config, _sm.LAST_ONNX_PATH, os.path.join(OUTPUTS_DIR, 'nets', 'ckpt_' + NAME + '_' + str(num_pos)), OUTPUTS_DIR)
         # EMA dual export: temporarily swap the shadow weights into the live
         # module (state_dict tensors are shared with the compiled model, so
         # in-place copy + restore keeps training untouched), export with an
@@ -3711,7 +3715,9 @@ def Train():
       print(f"INFO: final save skipped (checkpoint already written at {num_pos})")
     else:
       save_checkpoint(NAME, OUTPUTS_DIR, config, model_nocompile, state, str(num_pos))
+      _sm.LAST_ONNX_PATH = None
       save_model(NAME, OUTPUTS_DIR, config, model_nocompile, state, str(num_pos), True)
+      serving_export.launch(config, _sm.LAST_ONNX_PATH, os.path.join(OUTPUTS_DIR, 'nets', 'ckpt_' + NAME + '_' + str(num_pos)), OUTPUTS_DIR)
       # Final EMA export — without this, an off-cadence run end (or a run with
       # interval checkpointing disabled) would silently discard the freshest —
       # i.e. most valuable — averaged weights.

@@ -93,6 +93,9 @@ def save_checkpoint(NAME : str,
   print ('INFO: CHECKPOINT_FILENAME', SAVE_FULL_NAME)
 
 
+LAST_ONNX_PATH = None   # path of the last ONNX this module wrote successfully (None until then)
+
+
 def save_model(NAME : str,
                OUTPUTS_DIR : str,
                config : Configuration,
@@ -539,6 +542,8 @@ def save_model(NAME : str,
             # like C3-768-30-pre3-I8.onnx). Our nets are well under the 2 GB protobuf
             # limit so no external data file is needed.
             _onnx.save(onnx_model_16, SAVE_FULL_NAME)
+            global LAST_ONNX_PATH
+            LAST_ONNX_PATH = SAVE_FULL_NAME   # the post-export hook (serving_export.py) reads this
             # Clean up any leftover external-data sidecar from a previous export.
             _data_path = SAVE_FULL_NAME + ".data"
             if os.path.exists(_data_path):
