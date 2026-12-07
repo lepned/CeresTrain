@@ -61,6 +61,35 @@ def norm_owned_param_names(model):
   return names
 
 
+# Output-head families whose 2-D weight matrices take Opt WeightDecayHeads (2026-12-04) instead of WeightDecay:
+# the policy / value / value2 / HL-Gauss / uncertainty / moves-left / q-deviation heads (ceres_net.Head: fc and
+# fcFinal; ValueHeadFry / PolicyHeadFry: their Linears), the BT6-hybrid attention policy head, and the move-token
+# decoder's policy readout. Matched as the LEADING components of the parameter name (after torch.compile / DDP
+# prefixes), so 'value_head.' does not catch 'placement_value_head.' or 'stvalue_head.'. Not in the list on purpose:
+# the shared head front end (headPremap / headSharedLinear), the zero-init value injects and the training-only
+# auxiliary readouts (couplings and probes, not the heads' own matrices).
+HEAD_WEIGHT_DECAY_FAMILY = ('policy_head.', 'value_head.', 'value2_head.', 'hlg_head.', 'unc_head.', 'unc_policy.',
+                            'mlh_head.', 'qdev_upper.', 'qdev_lower.', 'fry_policy.', 'bt6h.policy.',
+                            'move_tokens.pol.')
+_NAME_PREFIXES = ('_orig_mod.', 'module.')
+
+
+def head_weight_matrix_names(model, decay):
+  """Full names of the head weight matrices that take WeightDecayHeads: trainable 2-D parameters of the families in
+  HEAD_WEIGHT_DECAY_FAMILY that are in `decay` (the decay set of partition_weight_decay), so biases, norm gains, raw
+  tables and LoRA adapters -- everything the partition keeps out of decay -- are never included."""
+  def bare(pn):
+    stripped = True
+    while stripped:
+      stripped = False
+      for pre in _NAME_PREFIXES:
+        if pn.startswith(pre):
+          pn, stripped = pn[len(pre):], True
+    return pn
+  return sorted(pn for pn, p in model.named_parameters()
+                if pn in decay and p.requires_grad and p.ndim == 2 and bare(pn).startswith(HEAD_WEIGHT_DECAY_FAMILY))
+
+
 def _lookahead_cls():
   from lookahead import Lookahead
   return Lookahead
@@ -179,6 +208,13 @@ def partition_weight_decay(model):
           elif "move_tokens.early_" in fpn or fpn.endswith("move_tokens.w_ep") or "move_tokens.kanc_" in fpn:
               # early read gain / zero-init projections, edge-policy projection, king-state tables / king-offset table
               # (MoveTokenKingState / MoveTokenKingOffsetBias, 2026-11-28): zero-init couplings like w_edge
+              no_decay.add(fpn)
+          elif "head_depth_mix." in fpn and (fpn.endswith(".coef") or fpn.endswith(".gate")):
+              # HeadDepthMix (head_depth_mix.py, 2026-12-04): the zero-init depth coefficients [K-1] ('static') and the
+              # zero-init per-channel gate [D] ('attn'): mixing coefficients on normalised states, the class of
+              # mix_gain / input_skip_a -> no_decay (a decay would pull the readers back to "last layer only" for
+              # free). depth_bias takes the bias rule, the depth norms the norm-ownership rule; the query / key
+              # Linears (wq / wk) are ordinary weight matrices -> decay through the whitelist.
               no_decay.add(fpn)
           elif "move_tokens.mix_gain" in fpn:
               # 2026-09-11 trunk-layer-mix gains: zero-init per-channel gains on RMS-normalised

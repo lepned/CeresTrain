@@ -15,12 +15,20 @@ import torch
 from torch import Tensor
 
 class RMSNorm(torch.nn.Module):
-  def __init__(self, d_model : int, eps : float =1e-6):
+  def __init__(self, d_model : int, eps : float =1e-6, learnable_scale : bool = True):
     super().__init__()
 
     self.d_model = d_model
     self.eps = eps
-    self.scale = torch.nn.Parameter(torch.ones(d_model))
+    # learnable_scale False (2026-12-04; NetDef QKNormLearnableScale false): the gain is fixed at 1. `scale` is then a
+    # persistent BUFFER of ones instead of a parameter: no gradient, in no optimizer group and in neither weight-decay
+    # set, while the state-dict key, the forward (x * scale) and the exported graph (the decomposed chain with its
+    # scale constant) keep the form every consumer of `.scale` expects (export folds, plugin export, FP32 marking).
+    self.learnable_scale = bool(learnable_scale)
+    if self.learnable_scale:
+      self.scale = torch.nn.Parameter(torch.ones(d_model))
+    else:
+      self.register_buffer('scale', torch.ones(d_model))
 
   def forward(self, x : Tensor) -> Tensor:
     # Explicit decomposed RMSNorm (Pow→Mean→Add→rsqrt→Mul→Mul). Mathematically

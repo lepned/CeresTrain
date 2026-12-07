@@ -207,7 +207,8 @@ class DotProductAttention(torch.nn.Module):
                smol_basis_k : int = 0, smol_basis_bank = None,
                smol_static_mode : int = 0, smol_static_bank = None, smol_rel_bins = None,
                gqa_kv_heads : int = 0, gqa_qk_dim : int = 0, gqa_v_dim : int = 0,
-               qkv_bias : bool = False, qk_norm_eps : float = 1e-6) -> None:
+               qkv_bias : bool = False, qk_norm_eps : float = 1e-6,
+               qk_norm_learnable_scale : bool = True) -> None:
     super().__init__()
 
     self.num_tokens_q = num_tokens_q
@@ -596,15 +597,23 @@ class DotProductAttention(torch.nn.Module):
         # Second Q projection for the differential head, mirrors q2.
         self.q2b = _maybe_wrap_lora(torch.nn.Linear(self.d_model * self.attention_multiplier, self.d_model * self.attention_multiplier, bias=USE_BIAS), self.layer_num)
 
+    # qk_norm_learnable_scale False (config QKNormLearnableScale, 2026-12-04): qLN / kLN without a learnable gain
+    # (RMSNorm with `scale` as a buffer of ones; same eps and same forward at initialisation as the learnable form).
+    self.qk_norm_learnable_scale = bool(qk_norm_learnable_scale)
+    assert self.qk_norm_learnable_scale or (use_qk_norm and norm_type == 'RMSNorm'),         'qk_norm_learnable_scale False needs use_qk_norm and norm_type RMSNorm'
     if self.use_qk_norm:
       # extra layernorm for enahnced training stability
       if self.gqa:
         # per-head norm over the qk_width channels; one gain vector shared by all heads (as the plain form)
-        self.qLN = make_norm(norm_type, self.qk_width, eps=qk_norm_eps)
-        self.kLN = make_norm(norm_type, self.qk_width, eps=qk_norm_eps)
+        _qk_norm_args = (self.qk_width, qk_norm_eps)
       else:
-        self.qLN = make_norm(norm_type, self.d_k * self.attention_multiplier)
-        self.kLN = make_norm(norm_type, self.d_k * self.attention_multiplier)
+        _qk_norm_args = (self.d_k * self.attention_multiplier, 1e-6)   # (make_norm's default eps, as before)
+      if self.qk_norm_learnable_scale:
+        self.qLN = make_norm(norm_type, _qk_norm_args[0], eps=_qk_norm_args[1])
+        self.kLN = make_norm(norm_type, _qk_norm_args[0], eps=_qk_norm_args[1])
+      else:
+        self.qLN = RMSNorm(_qk_norm_args[0], eps=_qk_norm_args[1], learnable_scale=False)
+        self.kLN = RMSNorm(_qk_norm_args[0], eps=_qk_norm_args[1], learnable_scale=False)
 
     RPE_INNER_DIM = 16 # rounded up to power of 2 (there are only 15 possible values of a -  b where a and b are 0...7)
 

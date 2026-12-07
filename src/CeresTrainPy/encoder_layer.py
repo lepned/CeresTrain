@@ -61,7 +61,8 @@ class EncoderLayer(torch.nn.Module):
                 gqa_kv_heads : int = 0, gqa_qk_dim : int = 0, gqa_v_dim : int = 0, qkv_bias : bool = False,
                 qk_norm_eps : float = 1e-6, extra_tokens : int = 0, ffn_bias : bool = None,
                 moe_experts : int = 0, moe_top_k : int = 2, moe_expert_hidden : int = 0, moe_init_seed : int = None,
-                parallel : bool = False, ln_out_scale : float = 1.0):
+                parallel : bool = False, ln_out_scale : float = 1.0,
+                qk_norm_learnable_scale : bool = True):
     super().__init__()
     # parallel (config ParallelBlocks, 2026-11-28): PaLM-style parallel layer y = x + Attn(ln1 x) + FFN(ln1 x), ONE
     #   shared pre-norm (ln2 is not built). Pre-norm, alpha 1, dense FFN only (config.py refuses the rest).
@@ -111,7 +112,8 @@ class EncoderLayer(torch.nn.Module):
                                          smol_rel_bins=smol_rel_bins,
                                          **({'gqa_kv_heads': gqa_kv_heads, 'gqa_qk_dim': gqa_qk_dim, 'gqa_v_dim': gqa_v_dim,
                                              'qkv_bias': qkv_bias, 'qk_norm_eps': qk_norm_eps}
-                                            if (gqa_kv_heads or gqa_qk_dim or gqa_v_dim) else {}))
+                                            if (gqa_kv_heads or gqa_qk_dim or gqa_v_dim) else {}),
+                                         **({} if qk_norm_learnable_scale else {'qk_norm_learnable_scale': False}))
     # FryInput (ceres_net): the last `extra_tokens` tokens of x are metadata tokens. They take part in the attention
     # and the FFN like any token; the per-square template bias is 0 on their rows and columns.
     self.extra_tokens = int(extra_tokens)

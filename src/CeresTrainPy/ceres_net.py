@@ -1656,6 +1656,8 @@ class CeresNet(nn.Module):
         kw.update(extra_tokens=self.fry_extra)
       if bool(getattr(config, 'NetDef_FFNNoBias', False)):
         kw.update(ffn_bias=False)
+      if not bool(getattr(config, 'NetDef_QKNormLearnableScale', True)):
+        kw.update(qk_norm_learnable_scale=False)   # QK-norm gains fixed at 1 (2026-12-04; see rms_norm.py)
       if i in self.ffn_moe_layers:
         kw.update(moe_experts=self.ffn_moe_experts, moe_top_k=self.ffn_moe_top_k, moe_expert_hidden=self.ffn_moe_hidden,
                   moe_init_seed=(_moe_seed_base * 1000003 + 0x3E0E * 4099 + i) % (2 ** 63))
@@ -2484,7 +2486,8 @@ class CeresNet(nn.Module):
         return EncoderLayer('T', 64, 64, _la_L, _la_D, int(round(self.FFN_MULT * _la_D)),
                             config.NetDef_UseQKV, config.NetDef_SoftCapCutoff, config.NetDef_UseQKNorm, _la_heads,
                             ffn_activation_type=config.NetDef_FFNActivationType, norm_type=config.NetDef_NormType,
-                            layernorm_eps=EPS, layerNum=i, pre_norm=True)
+                            layernorm_eps=EPS, layerNum=i, pre_norm=True,
+                            qk_norm_learnable_scale=bool(getattr(config, 'NetDef_QKNormLearnableScale', True)))
       with torch.random.fork_rng(devices=[]):
         self.lookahead = Lookahead(self.EMBEDDING_DIM, self.move_tokens.dm, _la_D, int(config.NetDef_LookaheadK),
                                    _la_layer, _la_L, 64 * HEAD_MULT, bool(config.NetDef_LookaheadToValue),
@@ -2546,6 +2549,35 @@ class CeresNet(nn.Module):
             f'{"ON" if self.move_stream.relations else "off"}; square write-back {"ON (zero-init)" if self.move_stream.write_back else "off"}; '
             f'edge input {"ON (d_e=%d)" % _ms_edge if _ms_edge else "off"}; zero-init handover into the decoder tokens; '
             f'{sum(p.numel() for p in self.move_stream.parameters()):,} params')
+
+    # HEAD DEPTH MIX (head_depth_mix.py, 2026-12-04; NetDef HeadDepthMix 'static' / 'attn', HeadDepthMixLayers K): the
+    # heads read the square states after the last K trunk layers instead of only the trunk output. Two readers with
+    # their own mix parameters: the move-token decoder's square input, and the shared head front end (with everything
+    # else that reads the trunk-end squares after the decoder). Both modes are residual forms around the plain
+    # trunk-end state with a zero-init coefficient / gate: step 0 equals the net without the option exactly. Built
+    # last and in a forked RNG stream, so every other parameter initialises as without it.
+    self.head_depth_mix = None
+    _hdm_mode = str(getattr(config, 'NetDef_HeadDepthMix', 'none') or 'none')
+    if _hdm_mode != 'none':
+      _hdm_k = int(config.NetDef_HeadDepthMixLayers)
+      assert 2 <= _hdm_k <= self.NUM_LAYERS, f'HeadDepthMixLayers must be in [2, NumLayers], got {_hdm_k}'
+      # one reader per consumer needs the consumers apart: other readers of the trunk-end squares (and the older
+      # depth-attention forms, which add their own depth context to the same tensors) are refused
+      assert not self.piece_tokens and not self.fry_extra, 'HeadDepthMix: no PieceTokens / FryInput (64 square states per depth)'
+      assert not self.use_value_depth_attention and not self.pda_mode,         'HeadDepthMix: value / policy depth attention (CERES_VALUE_DEPTH_ATTENTION, PolicyDepthAttention) must be off'
+      assert not self.use_gtab and not self.use_dual_plane and self.ray_context_mode == 0 and self.fry_policy is None              and (self.bt6h is None or self.bt6h.policy is None) and self.policy_head_form == 'mlp',         'HeadDepthMix: the policy must come from the move-token decoder or the plain MLP head (no GTAB / DualPlane / '         'RayContext / PolicyHeadFry / BT6 attention policy head / PolicyHeadForm fromto)'
+      from head_depth_mix import HeadDepthMix
+      with torch.random.fork_rng(devices=[]):
+        self.head_depth_mix = HeadDepthMix(self.EMBEDDING_DIM, _hdm_k, _hdm_mode, config.NetDef_NormType, self._norm_eps,
+                                           policy_reader=self.use_move_tokens,
+                                           depth_norms=self.trunk_end_norm is not None)
+      print(f'[ceres_net] HEAD DEPTH MIX ({_hdm_mode}): the states after trunk layers '
+            f'{self.NUM_LAYERS - _hdm_k}..{self.NUM_LAYERS - 1} -> '
+            f'{"the decoder squares and " if self.use_move_tokens else ""}the head front end '
+            f'({"one reader each" if self.use_move_tokens else "one reader: the policy head sits behind the front end"}); '
+            f'{"one norm per earlier depth" if self.trunk_end_norm is not None else "no depth norms (post-norm trunk)"}; '
+            f'zero-init residual form (step 0 == the plain net); '
+            f'{sum(p.numel() for p in self.head_depth_mix.parameters()):,} params')
 
 
   def _board_mix(self, i, flow):
@@ -2850,7 +2882,7 @@ class CeresNet(nn.Module):
     # state after effective layer k (0 = post-embedding), for every LoopCount.
     _collect_states = (self.use_value_depth_attention or self.pda_mode or (self.depth_probes_enabled and self.training)
                        or bool(self.mt_mix_layers) or (bool(self.mid_dec_blocks) and self.training)
-                       or self.mt_early_layer is not None)
+                       or self.mt_early_layer is not None or self.head_depth_mix is not None)
     # depth probes mean-pool each state over its tokens, so 32-token states are fine; the others index 64 squares
     assert not (pt_idx is not None and (self.use_value_depth_attention or self.pda_mode or self.mt_mix_layers)),       'PieceTokens: depth states for vda / pda / MoveTokenTrunkMix are 64-token; turn them off'
     _X = self.fry_extra     # FryInput: the metadata tokens at the end of the token axis; depth states are the 64 squares
@@ -3153,8 +3185,14 @@ class CeresNet(nn.Module):
         _md_x = (_md_x * self.mid_dec_gain[_j].to(_md_x.dtype)).to(flow.dtype)
         _md_pol.append(self.move_tokens(_md_sq13, _md_x)[0])
       self._last_mid_dec_policy = torch.stack(_md_pol, dim=1)                             # [B, n_mid, 1858]
+    # HEAD DEPTH MIX (head_depth_mix.py): the decoder reads its own mix of the last K depth states (_hdm_dec); `flow`
+    # becomes the head-side mix, read by the head front end and everything below (the decoder's square write-back,
+    # when on, is added to the head side as before).
+    _hdm_dec = flow
+    if self.head_depth_mix is not None:
+      _hdm_dec, flow = self.head_depth_mix(flow, vda_states)
     if getattr(self, 'use_move_tokens', False):
-      _mt_out = self.move_tokens(squares[:, :, 0:13].to(flow.dtype), flow,
+      _mt_out = self.move_tokens(squares[:, :, 0:13].to(flow.dtype), _hdm_dec,
                                  mix_states=[vda_states[k] for k in self.mt_mix_layers] if self.mt_mix_layers else None,
                                  # EGT state [B, 64, 64, d_e], or the hybrid's BT6 edge state [B, d_e, 64, 64] (after
                                  # its last site) turned channels-last: row = from-square, column = to-square
@@ -3166,12 +3204,12 @@ class CeresNet(nn.Module):
                                  **({'pre': _ms.decoder_pre(_mst), 'stream_add': _ms.handover(_mst)} if _mst is not None else {}))
       if self.lookahead is not None:
         # LOOKAHEAD (lookahead.py): reads the decoder's square input `flow`, its logits, token set and token states
-        _la_out = self.lookahead(flow, _mt_out[0], _mt_out[3], _mt_out[4], _mt_out[8])
+        _la_out = self.lookahead(_hdm_dec, _mt_out[0], _mt_out[3], _mt_out[4], _mt_out[8])
         _mt_out = _mt_out[:8]
       elif self.reply_stream is not None:
         # REPLY STREAM (reply_stream.py): the record (piece codes, castling rights, en passant), the decoder's square
         # input `flow`, its logits, token set and token states; same (policy add, value injects) contract as Lookahead
-        _la_out = self.reply_stream(flow, squares, _mt_out[0], _mt_out[3], _mt_out[4], _mt_out[8])
+        _la_out = self.reply_stream(_hdm_dec, squares, _mt_out[0], _mt_out[3], _mt_out[4], _mt_out[8])
         _mt_out = _mt_out[:8]
       if _mt_out[5] is not None:
         flow = flow + _mt_out[5].to(flow.dtype)
@@ -4912,6 +4950,18 @@ class CeresNet(nn.Module):
         self._log("action_played_loss" + stat_suffix, actp_loss, step=num_pos)
       for _k, _v in _mt_log.items():
         self._log(_k + stat_suffix, _v, step=num_pos)
+      if self.head_depth_mix is not None:
+        # HeadDepthMix: how far each reader has moved from the last layer (static: the coefficient of each earlier
+        # depth, 0 = the earliest of the K; attn: RMS of the per-channel gate)
+        for _hdm_rn in ('value', 'policy'):
+          _hdm_rd = getattr(self.head_depth_mix, _hdm_rn)
+          if _hdm_rd is None:
+            continue
+          if self.head_depth_mix.mode == 'static':
+            for _j, _v in enumerate(_hdm_rd.coef.detach().float().tolist()):
+              self._log(f"hdm_{_hdm_rn}_coef_{_j}" + stat_suffix, _v, step=num_pos)
+          else:
+            self._log(f"hdm_{_hdm_rn}_gate_rms" + stat_suffix, _hdm_rd.gate.detach().float().pow(2).mean().sqrt(), step=num_pos)
       if not isinstance(dpe_pi_loss, int):
         self._log("dp_edge_pi_loss" + stat_suffix, dpe_pi_loss, step=num_pos)
       if not isinstance(dpe_rel_loss, int):

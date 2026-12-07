@@ -106,6 +106,14 @@ class Configuration:
     self.Data_NumTPGFilesToSkipAfterShuffle = int(config_data.get('NumTPGFilesToSkipAfterShuffle', 0) or 0)
     self.Data_FractionQ = config_data.get('FractionQ', 0.0)
     self.Data_WDLLabelSmoothing = config_data.get('WDLLabelSmoothing', 0.0)
+    # HistoryMaskFraction (2026-12-04; after Chessformer): in TRAINING batches each position has, independently with
+    # this probability, its history hidden: history boards 1..7 := the current board and the repetition flags 104..111
+    # := 0 (exactly a position without history under the loaders' fill-in convention; see history_mask.py). Applied by
+    # train.py to the fetched batch on the device, for TPG and DirectFromV6 sources alike; the net, eval and export are
+    # untouched. 0 / absent = off (nothing is drawn, the batch is not touched).
+    self.Data_HistoryMaskFraction = float(config_data.get('HistoryMaskFraction', 0) or 0)
+    if not 0.0 <= self.Data_HistoryMaskFraction <= 1.0:
+      raise ValueError(f'HistoryMaskFraction must be in [0, 1], got {self.Data_HistoryMaskFraction}')
     # SquareBytesUnsigned (2026-11-13): read the TPG square bytes as UNSIGNED (byte / 100), as both engines feed
     # them. Default False = the loader's historical signed view (bytes above 127 become negative: the rule-50
     # channel 116 for counts >= 64), so existing configs and checkpoints are unaffected. Applies to TPGDataset
@@ -183,6 +191,16 @@ class Configuration:
     self.Opt_CheckpointFrequencyNumPositions = config_opt.get('CheckpointFrequencyNumPositions', 200_000_000)
     self.Opt_PyTorchCompileMode = config_opt.get('PyTorchCompileMode', "max-autotune")
     self.Opt_WeightDecay = config_opt.get('WeightDecay', 0.01)
+    # WeightDecayHeads (2026-12-04): decoupled weight decay of the 2-D weight matrices of the OUTPUT HEADS (policy,
+    # value, value2, HL-Gauss, uncertainty, moves-left, q-deviation heads and the move-token policy readout; the list
+    # is wd_partition.HEAD_WEIGHT_DECAY_FAMILY), used INSTEAD of WeightDecay for those tensors. Biases, norm gains and
+    # everything outside the list keep their treatment. The decay per step is lr * wd with the tensor's own lr (any
+    # LearningRateHeadsRatio / LearningRateBaseHeads included). None / absent = off (WeightDecay everywhere, the same
+    # optimizer groups as before). Under Muon it is a per-tensor scale on the group decay: needs WeightDecay > 0.
+    _wdh = config_opt.get('WeightDecayHeads', None)
+    self.Opt_WeightDecayHeads = None if _wdh is None else float(_wdh)
+    if self.Opt_WeightDecayHeads is not None and self.Opt_WeightDecayHeads < 0:
+      raise ValueError(f'WeightDecayHeads must be >= 0 (or null = off), got {self.Opt_WeightDecayHeads}')
     self.Opt_LearningRateBase = config_opt.get('LearningRateBase', 0.0005)
     # LR-decay shape and floor (TRAINING_RECOMMENDATIONS.md §4). 'linear'
     # (default) = legacy behavior; 'cosine' = half-cosine from the decay start
@@ -1598,6 +1616,17 @@ class Configuration:
       if int(os.environ.get('CERES_LORA_SMOLGEN_RANK_DIV', '0') or 0) > 0:
         raise ValueError('NBTSharedSmolgen is incompatible with CERES_LORA_SMOLGEN_RANK_DIV (the shared generator is not LoRA-wrapped)')
     self.NetDef_UseQKNorm = config_net_def.get('UseQKNorm', False)
+    # QKNormLearnableScale (2026-12-04): True (default) = the QK-norms of the trunk attention (qLN / kLN) carry a
+    # learnable per-channel gain, as before. False = the gain is fixed at 1: `scale` is a buffer of ones, not a
+    # parameter (not trained, in no optimizer group; the state-dict key and the exported graph keep their form, and
+    # the forward equals the learnable form at initialisation). Needs UseQKNorm and NormType RMSNorm.
+    _qkls = config_net_def.get('QKNormLearnableScale', True)
+    self.NetDef_QKNormLearnableScale = True if _qkls is None else bool(_qkls)
+    if not self.NetDef_QKNormLearnableScale:
+      if not self.NetDef_UseQKNorm:
+        raise ValueError('QKNormLearnableScale false needs UseQKNorm (silent no-op refused)')
+      if self.NetDef_NormType != 'RMSNorm':
+        raise ValueError(f'QKNormLearnableScale false needs NormType RMSNorm (got {self.NetDef_NormType!r})')
     self.NetDef_SoftCapCutoff = config_net_def.get('SoftCapCutoff', 100)
     # TRUNK BLOCK FREEZE (2026-09-29): train ONLY the up projection of the listed NBT blocks (current model
     # indices) until num_pos reaches TrunkFreezeUntilPositions. For grown blocks: under Muon the tiny, noisy
@@ -2474,6 +2503,42 @@ class Configuration:
           (bool(config_net_def.get('TrainOn4BoardSequences', False)), 'does not combine with TrainOn4BoardSequences'),
           (bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)')):
         _ms_refuse(_cond, _what)
+
+    # Head depth mix (head_depth_mix.py, 2026-12-04; off by default, nets without the keys are unchanged): the heads
+    # read the square states after the last K trunk layers instead of only the trunk output. One reader (own mix
+    # parameters) for the move-token decoder's square input and one for the shared head front end (value, value2,
+    # HL-Gauss, uncertainty, moves-left, q-deviation heads); without the decoder the policy head sits behind the front
+    # end and there is one reader. Step 0 equals the net without the option exactly (zero-init residual forms).
+    #   HeadDepthMix        'none' (default) | 'static' (learned coefficients over depth, per reader) |
+    #                       'attn' (per square: the last-layer state attends over its own K depth states)
+    #   HeadDepthMixLayers  K, the number of trunk layers read (default 4; 2..NumLayers); only with HeadDepthMix on
+    def _hdm_refuse(cond, what):
+      if cond:
+        raise ValueError(f'HeadDepthMix: {what}')
+    _hdm = config_net_def.get('HeadDepthMix', 'none')
+    _hdm = 'none' if _hdm is None else _hdm
+    _hdm_refuse(_hdm not in ('none', 'static', 'attn'), f"must be 'none', 'static' or 'attn', got {_hdm!r}")
+    self.NetDef_HeadDepthMix = _hdm
+    self.NetDef_HeadDepthMixLayers = 0
+    if _hdm == 'none':
+      _hdm_refuse('HeadDepthMixLayers' in config_net_def, 'HeadDepthMixLayers set but HeadDepthMix is off (silent no-op refused)')
+    else:
+      _hdm_k = config_net_def.get('HeadDepthMixLayers', 4)
+      _hdm_refuse(isinstance(_hdm_k, bool) or not isinstance(_hdm_k, int), f'HeadDepthMixLayers must be an integer, got {_hdm_k!r}')
+      _hdm_refuse(not 2 <= _hdm_k <= int(self.NetDef_NumLayers),
+                  f'HeadDepthMixLayers must be in [2, NumLayers] = [2, {int(self.NetDef_NumLayers)}], got {_hdm_k} '
+                  f'(the states after the last K trunk layers; 1 would be the plain net)')
+      self.NetDef_HeadDepthMixLayers = int(_hdm_k)
+      for _cond, _what in (
+          (int(self.NetDef_PieceTokens) > 0, 'does not combine with PieceTokens (64 square states per depth)'),
+          (bool(config_net_def.get('FryInput', False)), 'does not combine with FryInput (70 tokens)'),
+          (self.NetDef_PolicyHeadFry, 'does not combine with PolicyHeadFry (the policy must come from the decoder or the MLP head)'),
+          (bool(config_net_def.get('BT6Hybrid', False)) and not self.NetDef_UseMoveTokens,
+           'BT6Hybrid needs the move-token decoder as policy owner (the BT6 attention policy head reads the trunk-end squares itself)'),
+          (bool(config_net_def.get('UseDualPlane', False)), 'does not combine with UseDualPlane'),
+          (bool(self.NetDef_PolicyDepthAttention), 'does not combine with PolicyDepthAttention (two depth readers on one tensor)'),
+          (_lora, 'does not combine with LoRA (LoRARankDivisor)')):
+        _hdm_refuse(_cond, _what)
 
     # Round-2 puzzle-ladder arms (2026-11-28; all off by default, nets without the keys are unchanged).
     #   MoveTokenKingState       (bool) every move token (own and opponent) += both kings' final square states through

@@ -727,6 +727,30 @@ def Train():
       {"params": [param_dict[pn] for pn in sorted(list(no_decay)) if "rpe_factor" not in pn], "weight_decay": 0.0},
   ]
 
+  # WeightDecayHeads (config.py, 2026-12-04): the output heads' 2-D weight matrices take their own decoupled weight
+  # decay instead of WEIGHT_DECAY. AdamW-family optimizers: a third param group (only when the key is set, so the
+  # group structure of every other run is unchanged). Muon: per-tensor wd scales, in the Muon branch below.
+  WEIGHT_DECAY_HEADS = getattr(config, 'Opt_WeightDecayHeads', None)
+  _wdh_names = []
+  if WEIGHT_DECAY_HEADS is not None:
+    from wd_partition import head_weight_matrix_names
+    WEIGHT_DECAY_HEADS = float(WEIGHT_DECAY_HEADS)
+    _wdh_names = head_weight_matrix_names(model, decay)
+    if not _wdh_names:
+      raise ValueError('WeightDecayHeads set but no head weight matrix matched (a name-matching bug would otherwise '
+                       'train as if the key were absent)')
+    if config.Opt_LoRARankDivisor > 0:
+      raise ValueError('WeightDecayHeads is not supported with LoRARankDivisor > 0 (no weight-decay groups there)')
+    _wdh_set = set(_wdh_names)
+    optim_groups = [
+        {"params": [param_dict[pn] for pn in sorted(list(decay)) if "rpe_factor" not in pn and pn not in _wdh_set], "weight_decay": WEIGHT_DECAY},
+        optim_groups[1],
+        {"params": [param_dict[pn] for pn in _wdh_names], "weight_decay": WEIGHT_DECAY_HEADS},
+    ]
+    print(f"[train] WeightDecayHeads {WEIGHT_DECAY_HEADS:g}: {len(_wdh_names)} head weight matrices "
+          f"({sum(param_dict[pn].numel() for pn in _wdh_names):,} elements) at decoupled wd {WEIGHT_DECAY_HEADS:g} "
+          f"instead of {WEIGHT_DECAY:g}: {', '.join(_wdh_names)}", flush=True)
+
   if config.Opt_LoRARankDivisor > 0:
     # LoRA parameters are not in the saved model, so the above optim_groups is incomplete (won't work)
     # Therefore disable use of optim_groups (apply weight decay to all parameters).
@@ -813,6 +837,7 @@ def Train():
       if _rs_no_muon(n): return False            # ReplyStream (reply_stream.py): input maps, relation tables, score head, scorer, zero-init feedback: AdamW
       if _ms_no_muon(n): return False            # MoveStream relation tables / count table / edge coupling / zero-init handover: AdamW
       if 'head_mix' in n or 'hyper_conn' in n: return False   # NBT head-mix [G,c,c] / mHC mixing params (outer and inner): AdamW
+      if 'head_depth_mix.' in n: return False    # HeadDepthMix query / key projections (head_depth_mix.py): coupling partners of the zero-init gate, AdamW (as in every other scope)
       if 'lora' in n.lower(): return False      # low-rank adapters: orthogonalized updates unsuitable
       return True
     def _rs_no_muon(n):
@@ -973,6 +998,10 @@ def Train():
                     # 2026-09-11 review: the trunk-layer-mix gains are zero-init couplings of the same class as
                     # the injects (readers, not decoder body) -> same family, so a heads ratio treats them alike.
                     'move_tokens.mix_gain.',
+                    # 2026-12-04 HeadDepthMix (head_depth_mix.py): the depth readers in front of the decoder squares and
+                    # the head front end (coefficients / gate, query / key projections, depth norms): readers of the
+                    # same class as mix_gain and headPremap -> same family
+                    'head_depth_mix.',
                     # 2026-09-17 review: the minimax readouts (mm_v, mm_r and their zero-init alphas)
                     # are ADDED to the `pol` logits, so they are part of the policy readout. Without
                     # this they would train at the base/decoder rate while the readout they feed
@@ -1124,6 +1153,23 @@ def Train():
       _wd_scales.update({param_dict[pn]: 0.0 for pn in _rope_pns})
       print(f"[train] learnable RoPE: {len(_rope_pns)} freqs tables at Muon-AdamW wd 0 "
             f"({sum(param_dict[pn].numel() for pn in _rope_pns):,} elements)", flush=True)
+    # WeightDecayHeads (2026-12-04): muon.py decays every tensor it owns, Muon and internal-AdamW branch alike, by
+    # lr_p * group wd * wd scale per step, so the head matrices' own decay is the scale WEIGHT_DECAY_HEADS /
+    # WEIGHT_DECAY (set after the no-decay scales above; the head matrices are in the decay set, never in those).
+    if _wdh_names:
+      if not (WEIGHT_DECAY > 0):
+        raise ValueError('WeightDecayHeads under Muon is a scale on the group decay: it needs WeightDecay > 0')
+      _wdh_clash = [pn for pn in _wdh_names if param_dict[pn] in (_wd_scales or {})]
+      if _wdh_clash:
+        raise ValueError(f'WeightDecayHeads: {_wdh_clash} already carry a weight-decay scale '
+                         '(overlapping decay directives are refused rather than silently composed)')
+      _wd_scales = dict(_wd_scales or {})
+      _wd_scales.update({param_dict[pn]: WEIGHT_DECAY_HEADS / WEIGHT_DECAY for pn in _wdh_names})
+      _wdh_muon = {id(p) for p in muon_params}
+      _wdh_n_muon = sum(1 for pn in _wdh_names if id(param_dict[pn]) in _wdh_muon)
+      print(f"[train] WeightDecayHeads under Muon: wd scale {WEIGHT_DECAY_HEADS / WEIGHT_DECAY:g} on {len(_wdh_names)} tensors "
+            f"({_wdh_n_muon} in the Muon branch, {len(_wdh_names) - _wdh_n_muon} in the internal AdamW); "
+            f"decay per step = the tensor's lr x {WEIGHT_DECAY_HEADS:g}", flush=True)
     # MuonHyperball: the Muon matrices minus the no_decay (embedding-like) set.
     _hb_params = None; _hb_ratio = 1.0
     if getattr(config, 'Opt_MuonHyperball', False):
@@ -1133,6 +1179,11 @@ def Train():
       print(f"[train] Muon HYPERBALL: {len(_hb_params)} of {len(muon_params)} Muon matrices on fixed-norm spheres, "
             f"relative step {config.Opt_HyperballRelativeLR} at peak (ratio {_hb_ratio:.4g} to LearningRateBase {LR}); "
             f"no weight decay on them (R = norm at first Hyperball step, kept in optimizer state)", flush=True)
+    if _wdh_names and _hb_params:
+      _hb_ids = {id(p) for p in _hb_params}
+      if any(id(param_dict[pn]) in _hb_ids for pn in _wdh_names):
+        raise ValueError('WeightDecayHeads: a head matrix is a Hyperball parameter (no weight decay there); '
+                         'the two do not combine under this MuonAdamWScope')
     optimizer = Muon(lr=LR, wd=WEIGHT_DECAY, momentum=_muon_mom, adamw_betas=(config.Opt_Beta1, config.Opt_Beta2), adamw_eps=_muon_aeps, muon_params=muon_params, adamw_params=adamw_params, adamw_lr=_heads_lr, head_split_specs=_phm_specs or None, lr_ratios=_lr_ratios or None, wd_scales=_wd_scales, hyperball_params=_hb_params, hyperball_lr_ratio=_hb_ratio)
     if IS_DISTRIBUTED and bool(getattr(config, 'Opt_MuonDistributed', False)):
       # Newton-Schulz on one owner rank per matrix, updates broadcast (muon.py enable_distributed); bit-identical result
@@ -2686,6 +2737,21 @@ def Train():
       if _prof is not None:
         _prof_wait[0] += time.time() - _t
       yield b
+  # HistoryMaskFraction (data config; history_mask.py): the mask draws from its OWN generator on the device, seeded
+  # from the run's TorchSeed and the rank -- every DDP rank masks differently (the ranks otherwise seed identically)
+  # and no other random draw of the run moves when the option is switched on.
+  HISTORY_MASK_FRACTION = float(getattr(config, 'Data_HistoryMaskFraction', 0) or 0)
+  _hm_masked = _hm_seen = 0
+  _hm_generator = None
+  if HISTORY_MASK_FRACTION > 0 and not config.Exec_ExportOnly:
+    from history_mask import apply_history_mask, make_history_mask_generator
+    _hm_generator = make_history_mask_generator(device, _torch_seed if _torch_seed not in (None, '') else None, RANK)
+    print(f'[train] HISTORY MASK: each training position has its history hidden with probability '
+          f'{HISTORY_MASK_FRACTION:g} (history boards 1..7 := current board, repetition flags := 0; '
+          f'own random stream per rank)', flush=True)
+  elif config.Exec_ExportOnly:
+    HISTORY_MASK_FRACTION = 0.0
+
   # Train Network
   for batch_idx, (batch) in enumerate(_timed_batches(dataloader) if _prof_n > 0 else dataloader):
     if (num_pos >= MAX_POSITIONS and not config.Exec_ExportOnly):
@@ -2727,6 +2793,14 @@ def Train():
     if _stream_tag is not None:
       _ds_track(_stream_tag, RANK)
 
+    # HistoryMaskFraction (data config, 2026-12-04; history_mask.py): hide the history of a random share of this
+    # training batch's positions, in place on the device, before anything reads the squares (hard-replay intake
+    # therefore stores a position as the net saw it). One place for TPGDataset and DirectFromV6 batches.
+    if HISTORY_MASK_FRACTION > 0:
+      for _hm_sub in ([batch] if isinstance(batch, dict) else batch):
+        _hm_masked += apply_history_mask(_hm_sub['squares'], HISTORY_MASK_FRACTION, _hm_generator)
+        _hm_seen += _hm_sub['squares'].shape[0]
+
     model.train()
 
     # QAT: observe activation ranges for the first CERES_QAT_CALIB_POS positions,
@@ -2742,6 +2816,9 @@ def Train():
     show_losses = (num_pos - _last_show_losses_pos) >= (1024 * 64)
     if show_losses:
       _last_show_losses_pos = num_pos
+      if HISTORY_MASK_FRACTION > 0 and _hm_seen > 0:
+        core._log("history_mask_share", float(_hm_masked) / _hm_seen, step=num_pos)   # realised share since the last log
+        _hm_masked = _hm_seen = 0
 
     is_accumulating = ((batch_accumulation_counter + 1) % num_batches_gradient_accumulate) != 0
 
