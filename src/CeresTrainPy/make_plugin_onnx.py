@@ -19,7 +19,7 @@ USAGE (Windows, from the TensorRT 11.3 venv that has onnx + numpy + tensorrt + p
               [64]  work/squares_real_b64.bin   [x4] the same 64 as batch 256   [256] eval_set13 0..255
             limits FP16: W-L mean <= 0.0003 on all sets, policy KL mean <= 3e-6 on [256]
                    INT8: W-L mean <= 0.0025 on all sets, top-1 >= 63/64 and >= 253/256 ([x4], [256]), KL <= 3e-4 on [256]
-            prints PASS / FAIL, exit code 3 on FAIL. The GPU must be free (no EngineBattle / Mycel / Ceres running).
+            prints PASS / FAIL, exit code 3 on FAIL. The GPU must be free (no EngineBattle / Ceres running).
   --keep    keep the intermediates in <out_dir>/work (each graph step's result is saved there too)
   --plugin DLL    library for the gate (default C:/Dev/Chess/trt_bt6_plugin/build_r4/bt6_trt_plugin_r4.dll)
 

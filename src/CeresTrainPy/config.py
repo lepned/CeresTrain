@@ -1149,7 +1149,7 @@ class Configuration:
            "with ValueHLGaussServeDraw 'none' the WDL head is not served: LossValueMultiplier must be 0"),
           (bool(self.NetDef_MoveTokenExpectedValue), 'MoveTokenExpectedValue adds to the WDL logits: not wired with it'),
           (bool(self.NetDef_TrainOn4BoardSequences), 'TrainOn4BoardSequences (value-diff losses) is not wired with it'),
-          # review 11-23: sigma 0 = one-hot buckets -> NaN in the HL-Gauss target; the Mycel / lc0ex kernel needs a
+          # review 11-23: sigma 0 = one-hot buckets -> NaN in the HL-Gauss target; the lc0ex kernel needs a
           # power-of-two bucket count; value losses that would train through the served log-WDL are refused
           (self.Opt_HLGaussSigmaScale is not None and float(self.Opt_HLGaussSigmaScale) <= 0,
            'needs HLGaussSigmaScale > 0 (one-hot buckets are not supported for the served head)'),

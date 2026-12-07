@@ -2,7 +2,7 @@
 
 Why: the BT6 term-read attentions (bt6_native_terms.py, A = softmax(H) * 2 sigmoid(Wg e + bg)) export as
     Softmax(H) -> Mul(gate) -> MatMul(V).
-TensorRT 11.3 (strongly typed, the Ceres / Mycel serving builds) fuses that chain into one attention kernel and
+TensorRT 11.3 (strongly typed, the Ceres serving builds) fuses that chain into one attention kernel and
 computes it WRONG: on prod_1920_12_nbt3d3_smAnt135notripei_t80t91_8B @100M the value W-L error against PyTorch was
 0.088 mean / 0.82 max and the puzzle readings fell 60-117 points. TensorRT 10.16 and onnxruntime run the same file
 correctly; with the gate removed TensorRT 11.3 matches onnxruntime through the whole net; FP32 Casts around the

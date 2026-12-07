@@ -1,6 +1,6 @@
 """Lc0 classical 112-plane input for positions given by FEN only, as plane masks + values (the lc0ex input form).
 
-A Python port of mycel's `Lc0Net.EncodeMasks` (src/Mycel/Lc0Net.cs) for a board without move history, i.e. lc0's
+A Python port of the lc0 input encoder (`EncodeMasks`) for a board without move history, i.e. lc0's
 INPUT_CLASSICAL_112_PLANE with history fill "fen_only":
 
 * planes 13h .. 13h + 12 (h = 0..7 plies back): our P N B R Q K, their P N B R Q K, repetition. Element s = square s
