@@ -639,6 +639,15 @@ def Train():
   # max-logit monitors BEFORE torch.compile so the training-only stash branch
   # specializes into the compiled graph. Module refs kept for the post-step clip.
   QK_CLIP_TAU = float(getattr(config, 'Opt_QKClipTau', 0) or 0)
+  _ms_scale_max = float(getattr(config, 'Opt_MoveStreamNormScaleMax', 0) or 0)
+  _ms_scale_mods = []; _ms_scale_last_report = [-10**18]
+  if _ms_scale_max > 0:
+    from move_stream import MoveStreamBlock as _MSB
+    _ms_scale_mods = [_mod for _mod in model.modules() if isinstance(_mod, _MSB)]
+    if not _ms_scale_mods:
+      raise ValueError('MoveStreamNormScaleMax set but the net has no move stream')
+    print(f'[train] MoveStreamNormScaleMax {_ms_scale_max:g}: norm gains of {len(_ms_scale_mods)} move-stream blocks capped '
+          f'after every optimizer step', flush=True)
   _qk_clip_mods = []
   _qk_clip_last_report = [-10**18]  # mutable so the train loop can throttle QKCLIP prints
   _qk_clip_sync = None              # cross-rank stash reduction (DDP only); None = single-GPU
@@ -3516,6 +3525,13 @@ def Train():
             print(f'QKCLIP: {num_pos} , {_clip_total} heads clipped (tau {QK_CLIP_TAU})', flush=True)
           if writer is not None:
             writer.add_scalar('qk_clip_heads', _clip_total, num_pos)
+
+      # MoveStreamNormScaleMax: cap on the move-stream norm gains (deterministic, so every DDP rank applies the same).
+      if _ms_scale_max > 0:
+        _n_clamped = sum(_m.clamp_norm_scales(_ms_scale_max) for _m in _ms_scale_mods)
+        if _n_clamped > 0 and num_pos - _ms_scale_last_report[0] > 1_000_000:
+          _ms_scale_last_report[0] = num_pos
+          print(f'MSSCALE: {num_pos} , {_n_clamped} norm gains clamped (max {_ms_scale_max:g})', flush=True)
 
       # EMA shadow update (see setup block): lc0 capped running average.
       # Runs AFTER the QK-clip rescale so the shadow never integrates weight

@@ -526,6 +526,12 @@ class Configuration:
     # training is stable. 0/null/absent = off. Typical tau ~ SoftCapCutoff
     # territory (e.g. 100); ineffective (and skipped) under UseQKNorm.
     self.Opt_QKClipTau = float(config_opt.get('QKClipTau', 0) or 0)
+    # MoveStreamNormScaleMax (2026-12-07): cap on |gain| of the move-stream blocks' norm layers, applied after every
+    # optimizer step (MoveStreamBlock.clamp_norm_scales). 0 / absent = off. The gains sit outside the QK-clip and grew
+    # without bound in the write attention of the 768x20 run (2 -> 17.7 from 300M to 700M).
+    self.Opt_MoveStreamNormScaleMax = float(config_opt.get('MoveStreamNormScaleMax', 0) or 0)
+    if self.Opt_MoveStreamNormScaleMax < 0:
+      raise ValueError(f'MoveStreamNormScaleMax must be >= 0 (0 = off), got {self.Opt_MoveStreamNormScaleMax}')
     # POLICY/VALUE GRADIENT-CONFLICT PROBE (0/absent = off): every N optimizer steps,
     # differentiate the policy-family and value-family loss subtotals SEPARATELY and
     # report the cosine between the two gradients on the parameters they share, plus

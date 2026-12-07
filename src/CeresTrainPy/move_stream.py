@@ -135,12 +135,12 @@ class MoveStreamBlock(nn.Module):
     rows(self.qkv.weight, 0, sq[h:2 * h]); rows(self.qkv.weight, ds, sq[h:2 * h])       # self: q | k chunks
     if self.write_back:
       rows(self.wq.weight, 0, sq[2 * h:]); rows(self.wkv.weight, 0, sq[2 * h:])        # write: q | k (first chunk)
-    return clipped
+    self._clip_relation_tables(gamma, sq); return clipped
 
   def _attn(self, qh, kh, vh, bias=None, slot=None, kmask=None, qmask=None):
     s = torch.matmul(qh, kh.transpose(2, 3)) * self.scale
     if slot is not None and self.training and self.qk_clip_monitor:
-      _m = s.detach().float()
+      _m = (s if bias is None else s + bias.to(s.dtype)).detach().float()   # total logit: q.k + relation terms
       if kmask is not None:
         _m = _m + kmask.float()
       if qmask is not None:
@@ -183,6 +183,33 @@ class MoveStreamBlock(nn.Module):
       # a board without candidates: every key is masked, the softmax is uniform garbage -> zero
       flow = flow + (self.wo(o) * any_valid.to(o.dtype).reshape(-1, 1, 1)).to(flow.dtype)
     return x, flow
+
+  @torch.no_grad()
+  def _clip_relation_tables(self, gamma, sq):
+    """Relation part of the per-head clip (2026-12-07, after the 768x20 run: with only q.k clipped, the write heads of
+    blocks 13 / 19 kept sharpening through the unclipped relation tables, max |C1|, |Pq| 1.5 -> 15 from 300M to 700M).
+    The monitored logit is the total s = q.k + sum_c (C1 + q . Pq) R (the 'q' of the write direction is its key); with
+    the q / k rows scaled by sqrt(gamma), C1 * gamma and Pq * sqrt(gamma) scale the total by exactly gamma."""
+    h = self.h
+    for rel, g, r in ((self.rel_x, gamma[:h], sq[:h]), (self.rel_w if self.write_back else None, gamma[2 * h:], sq[2 * h:])):
+      if rel is None:
+        continue
+      on = (g < 0.9999).to(rel.C1.dtype)
+      rel.C1.mul_((on * g.to(rel.C1.dtype) + (1 - on)).reshape(h, 1))
+      rel.Pq.mul_((on * r.to(rel.Pq.dtype) + (1 - on)).reshape(h, 1, 1))
+
+  @torch.no_grad()
+  def clamp_norm_scales(self, smax):
+    """Cap on |gain| of the block's norm layers (Opt MoveStreamNormScaleMax, 2026-12-07): the gains are outside the
+    QK-clip and carry no effective decay, and ln_m (the write keys AND values) grew 2 -> 17.7 in block 19 from 300M to
+    700M of the 768x20 run, undoing each clip and inflating the write-back. Returns the number of gains clamped."""
+    n = 0
+    for name in ('ln_s', 'ln1', 'ln2', 'ln3', 'ln_m'):
+      sc = getattr(getattr(self, name, None), 'scale', None)
+      if sc is not None:
+        n += int((sc.abs() > smax).sum().item())
+        sc.clamp_(min=-smax, max=smax)
+    return n
 
 
 class MoveStream(nn.Module):
