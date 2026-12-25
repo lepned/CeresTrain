@@ -1115,7 +1115,7 @@ class DotProductAttention(torch.nn.Module):
     smolgen = self.smolgenPrepLayer(smolgen)
     if opacity is not None:
       # [B, heads, 64] @ [64, 4096]: per pair of squares, the summed opacity of the squares between them
-      smolgen = smolgen - self.smolgen_opacity * torch.matmul(opacity.to(smolgen.dtype), opacity_between_matrix(smolgen.device, smolgen.dtype))
+      smolgen = smolgen + torch.matmul(opacity.to(smolgen.dtype), opacity_between_matrix(smolgen.device, smolgen.dtype, -self.smolgen_opacity))
     smolgen = smolgen.reshape(-1, self.num_heads, self.num_tokens_q, self.num_tokens_q)
 
     if self.use_smolgen_delta:

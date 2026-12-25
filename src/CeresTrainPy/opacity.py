@@ -47,12 +47,14 @@ ONE_BLOCKER_OPACITY_MAX = OPACITY_MAX
 _BETWEEN = {}
 
 
-def between(device, dtype) -> torch.Tensor:
-  """The [64, 4096] geometry, ONE tensor per (device, dtype) for the whole process: not a buffer of every attention
-  (a buffer per layer is broadcast by DDP in every forward and stored once per layer)."""
-  key = (str(device), dtype)
+def between(device, dtype, factor: float = 1.0) -> torch.Tensor:
+  """The [64, 4096] geometry times `factor`, ONE tensor per (device, dtype, factor) for the whole process: not a
+  buffer of every attention (a buffer per layer is broadcast by DDP in every forward and stored once per layer).
+  factor = -scale gives the bias in ONE product (no separate multiply by the scale: in a served graph that multiply is
+  a kernel of its own, a third of the opacity's cost on a small net)."""
+  key = (str(device), dtype, float(factor))
   if key not in _BETWEEN:
-    _BETWEEN[key] = squares_between_matrix().to(device=device, dtype=dtype)
+    _BETWEEN[key] = (squares_between_matrix() * float(factor)).to(device=device, dtype=dtype)
   return _BETWEEN[key]
 
 
@@ -109,7 +111,7 @@ class OpacityBias(nn.Module):
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     B, H = x.shape[0], self.heads
     o, z = self.opacity(x)
-    bias = (-self.scale) * self.pair_sums(o).view(B, H, 64, 64)
+    bias = torch.matmul(o, between(o.device, o.dtype, -self.scale)).view(B, H, 64, 64)    # = -scale * pair sums
     if self.query_gate:
       g = 2.0 * torch.sigmoid(z[..., H:2 * H]).transpose(1, 2)                         # [B, heads, 64 query]
       bias = bias * g.unsqueeze(-1)
