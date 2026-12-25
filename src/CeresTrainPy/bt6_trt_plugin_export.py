@@ -752,16 +752,22 @@ def decoder(m, control: str = "") -> str:
     return n
 
   # ---- the shared square K|V GEMM: Split into 8 x 512 (xkv 0..3 | pm_kv 0..3)
-  kvsplit = [n for n in g.node if n.op_type == "Split" and len(n.output) == 8]
+  # (2026-12-25: any number of decoder blocks nb -- the Split has 2 nb outputs, xkv 0..nb-1 | pm_kv 0..nb-1; was fixed
+  # to the 4 blocks of the 768x16 net)
+  kvsplit = [n for n in g.node if n.op_type == "Split" and len(n.output) in (4, 6, 8) and is_init(n.input[1])
+             and arr(n.input[1]).tolist() == [512] * len(n.output)]
   assert len(kvsplit) == 1, len(kvsplit)
   kvsplit = kvsplit[0]
-  assert arr(kvsplit.input[1]).tolist() == [512] * 8
+  nb = len(kvsplit.output) // 2
+  assert arr(kvsplit.input[1]).tolist() == [512] * (2 * nb)
   kv = kvsplit.input[0]
   kv_part = {o: j for j, o in enumerate(kvsplit.output)}
 
   # ---- body softmaxes (the ones feeding a MatMul), in topological order: per block self, cross, pm
   sms = [n for n in g.node if n.op_type == "Softmax" and any(c.op_type == "MatMul" for c in cons[n.output[0]])]
-  assert len(sms) == 12, len(sms)
+  if any("move_tokens" in _scope(n) for n in sms):     # a trunk / stream not yet rewritten: the decoder's own only
+    sms = [n for n in sms if "move_tokens" in _scope(n)]
+  assert len(sms) == 3 * nb, (len(sms), nb)
   scale = float(np.float32(32 ** -0.5))
   att = []
   for si, sm in enumerate(sms):
@@ -808,7 +814,7 @@ def decoder(m, control: str = "") -> str:
       sp2 = prod[ks]
       assert sp2.op_type == "Split" and len(sp2.output) == 2 and sp2.output[0] == ks, sm.name
       j = kv_part[sp2.input[0]]
-      assert j == (blk if kind == 1 else 4 + blk), (sm.name, j)
+      assert j == (blk if kind == 1 else nb + blk), (sm.name, j)
       rec["k_off"], rec["v_off"] = 512 * j, 512 * j + 256
       if kind == 2:
         # GatherND tables (dk in the score cone, dv in the output cone), dk / dv row 0 == the from-square constants
@@ -975,10 +981,10 @@ def main(argv=None) -> int:
   if a.step == "params":
     print(dump_params(a.net, a.out)); return 0
   m = onnx.load(a.onnx_in)
-  # 2026-12-25: the plugins know no opacity bias (opacity.py); the rewrites would prune its subgraph and serve the net
-  # without it
+  # 2026-12-25: the trunk / stream plugins know no opacity bias (opacity.py); their rewrites would prune its subgraph
+  # and serve the net without it. The decoder step does not touch the trunk or the stream: allowed.
   _op = sorted({k for n in m.graph.node for k in ("attn_opacity", ".opac'") if k in _scope(n)})
-  if _op:
+  if _op and a.step != "decoder":
     raise NotImplementedError(f"bt6_trt_plugin_export: the net has an opacity bias ({', '.join(_op)}): not in the plugins")
   if a.step in ("terms", "sites"):
     P = dict(np.load(a.params))
