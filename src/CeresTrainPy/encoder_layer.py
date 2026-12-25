@@ -40,6 +40,7 @@ class EncoderLayer(torch.nn.Module):
                 smolgen_opacity : float = 0.0,
                 attn_opacity : float = 0.0, attn_opacity_query_gate : bool = False,
                 attn_opacity_one_blocker : bool = False, rpe_query_only : bool = False,
+                attn_opacity_zero_start : bool = False,
                 smoe_mode : str = 'None', smoe_num_experts : int = 0,
                 smoe_expert_input_dim : int = 0,
                 alpha : float = 1, layerNum : int = 0, dropout_rate : float = 0,
@@ -115,7 +116,8 @@ class EncoderLayer(torch.nn.Module):
                                          smol_rel_bins=smol_rel_bins,
                                          **({'smolgen_opacity': smolgen_opacity} if smolgen_opacity else {}),
                                          **({'attn_opacity': attn_opacity, 'attn_opacity_query_gate': attn_opacity_query_gate,
-                                             'attn_opacity_one_blocker': attn_opacity_one_blocker} if attn_opacity else {}),
+                                             'attn_opacity_one_blocker': attn_opacity_one_blocker,
+                                             'attn_opacity_zero_start': attn_opacity_zero_start} if attn_opacity else {}),
                                          **({'rpe_query_only': True} if rpe_query_only else {}),
                                          **({'gqa_kv_heads': gqa_kv_heads, 'gqa_qk_dim': gqa_qk_dim, 'gqa_v_dim': gqa_v_dim,
                                              'qkv_bias': qkv_bias, 'qk_norm_eps': qk_norm_eps}

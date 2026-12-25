@@ -20,6 +20,10 @@ Two extensions, each off by default:
                   P(exactly one blocker between i and j) = exp(-S2) * sum_k expm1(o2[k])        (S2 = sum_k o2[k])
               and B += w[h] * that, w zero at initialisation (a head may learn either sign).
 
+Zero start (OpacityZeroStart; for switching the bias on in a net that is already trained): the bias is multiplied
+by a per-head gain that starts at 0, so the net computes exactly what it computed before; the gain has gradient
+from the first step (the opacity behind it is not zero) and every head chooses how much blocking it wants.
+
 Initialisation: proj weight 0, opacity bias -2 (softplus = 0.13, the level the trained biases of dje's net sit at), so
 the bias starts as a pure function of the number of squares between and no random number is drawn (every other tensor
 of the net initialises as without the option).
@@ -68,7 +72,7 @@ class OpacityBias(nn.Module):
   """x [B, 64, d_in] -> the per-head attention bias [B, heads, 64 (query), 64 (key)]."""
 
   def __init__(self, d_in: int, heads: int, scale: float = 4.0, query_gate: bool = False, one_blocker: bool = False,
-               init_bias: float = -2.0) -> None:
+               init_bias: float = -2.0, zero_start: bool = False) -> None:
     super().__init__()
     self.heads, self.scale = int(heads), float(scale)
     self.query_gate, self.one_blocker = bool(query_gate), bool(one_blocker)
@@ -81,6 +85,7 @@ class OpacityBias(nn.Module):
       if self.query_gate:
         self.proj.bias[self.heads:2 * self.heads].zero_()
     self.one_w = nn.Parameter(torch.zeros(self.heads)) if self.one_blocker else None
+    self.gain = nn.Parameter(torch.zeros(self.heads)) if zero_start else None      # OpacityZeroStart: per-head strength
 
   def opacity(self, x: torch.Tensor):
     """-> (o [B, heads, 64], z [B, 64, n] the raw projection)."""
@@ -98,6 +103,8 @@ class OpacityBias(nn.Module):
     if self.query_gate:
       g = 2.0 * torch.sigmoid(z[..., H:2 * H]).transpose(1, 2)                         # [B, heads, 64 query]
       bias = bias * g.unsqueeze(-1)
+    if self.gain is not None:
+      bias = bias * self.gain.to(bias.dtype).view(1, H, 1, 1)
     if self.one_blocker:
       # float32 island: under autocast a matmul runs in the autocast dtype whatever its inputs are, and the rounding
       # of these sums lands in an exponent
@@ -126,7 +133,8 @@ class MoveOpacity(nn.Module):
   en passant are not removed.
   """
 
-  def __init__(self, s_dim: int, heads: int, ds: int, scale: float = 4.0, init_bias: float = -2.0) -> None:
+  def __init__(self, s_dim: int, heads: int, ds: int, scale: float = 4.0, init_bias: float = -2.0,
+               zero_start: bool = False) -> None:
     super().__init__()
     self.heads, self.scale = int(heads), float(scale)
     with torch.random.fork_rng(devices=[]):
@@ -136,6 +144,8 @@ class MoveOpacity(nn.Module):
       self.proj.weight.zero_()
       self.proj.bias.fill_(init_bias)
     nn.init.zeros_(self.path_in.weight)
+    # OpacityZeroStart: per-head strength of the sight bias, 0 at the start (path_in is zero-init anyway)
+    self.gain = nn.Parameter(torch.zeros(self.heads)) if zero_start else None
 
   def forward(self, fn: torch.Tensor, fr: torch.Tensor, to: torch.Tensor):
     """fn [B, 64, s_dim] normed square states, fr / to [B, M] int64 -> (token add [B, M, d_s],
@@ -152,4 +162,6 @@ class MoveOpacity(nn.Module):
       o_fr = torch.gather(o, 2, fr.unsqueeze(1).expand(B, H, M))                       # [B, heads, M]
       fr_between = btw.view(4096, 64)[fr * 64 + to]                                    # [B, M, 64]: from between (to, j)?
       sight = (S_to - o_fr.unsqueeze(-1) * fr_between.unsqueeze(1)).clamp(min=0.0)
+      if self.gain is not None:
+        sight = sight * self.gain.float().view(1, H, 1, 1)
     return self.path_in(path.transpose(1, 2).to(z.dtype)), ((-self.scale) * sight).to(z.dtype)

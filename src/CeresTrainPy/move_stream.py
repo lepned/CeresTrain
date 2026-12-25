@@ -53,14 +53,14 @@ MS_MASK = -1e4
 
 class MoveStreamBlock(nn.Module):
   def __init__(self, ds: int, s_dim: int, heads: int, ffn_mult: int, norm_type: str, relations: bool, write_back: bool,
-               opacity: float = 0.0):
+               opacity: float = 0.0, opacity_zero_start: bool = False):
     super().__init__()
     # MoveStreamOpacity (opacity.py, 2026-12-25; opacity = the scale, 0 = off): the opacity of the move's own path into
     # the token, and "what blocks the line from the move's to-square" as a bias on the cross / write-back scores
     self.opac = None
     if opacity:
       from opacity import MoveOpacity
-      self.opac = MoveOpacity(s_dim, heads, ds, float(opacity))      # zero / constant init, no RNG draw
+      self.opac = MoveOpacity(s_dim, heads, ds, float(opacity), zero_start=opacity_zero_start)   # no RNG draw
     assert ds % heads == 0, f'MoveStreamDim {ds} must be divisible by MoveStreamHeads {heads}'
     self.h, self.dk = heads, ds // heads
     self.scale = self.dk ** -0.5
@@ -232,7 +232,8 @@ class MoveStream(nn.Module):
   """begin(dec, squares13, flow, edge) -> state; step(i, flow, state) -> (flow, state); handover(state) -> [B, M, dm]."""
 
   def __init__(self, s_dim: int, ds: int, heads: int, ffn_mult: int, norm_type: str, start: int, num_layers: int,
-               dec_dm: int, relations: bool, write_back: bool, edge_dim: int = 0, opacity: float = 0.0):
+               dec_dm: int, relations: bool, write_back: bool, edge_dim: int = 0, opacity: float = 0.0,
+               opacity_zero_start: bool = False):
     super().__init__()
     self.start, self.num_layers, self.ds = int(start), int(num_layers), int(ds)
     assert 0 <= self.start < self.num_layers, (start, num_layers)
@@ -246,7 +247,7 @@ class MoveStream(nn.Module):
       from move_relations import MoveRelations
       self.mrel = MoveRelations(ds, counts=True)         # buffers + the zero-init count table
     self.blocks = nn.ModuleDict({str(l): MoveStreamBlock(ds, s_dim, heads, ffn_mult, norm_type, relations, write_back,
-                                                         opacity=opacity)
+                                                         opacity=opacity, opacity_zero_start=opacity_zero_start)
                                  for l in range(self.start, self.num_layers)})
     self.out_ln = make_norm(norm_type, ds)
     self.ho = nn.Linear(ds, dec_dm, bias=False)           # the zero-init handover projection

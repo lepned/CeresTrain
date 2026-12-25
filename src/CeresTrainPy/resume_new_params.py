@@ -32,11 +32,20 @@ def _is_reader_key(key: str) -> bool:
   return (".inner." in key or ".attention.bt6t." in key) and key.endswith(BT6_READER_SUFFIXES)
 
 
+def _is_opacity_key(key: str) -> bool:
+  """A parameter of an opacity bias (opacity.py): a trunk attention's or a move-stream block's."""
+  return ".attention.attn_opacity." in key or (key.startswith("move_stream.") and ".opac." in key)
+
+
 def is_switch_parameter(key: str, config) -> bool:
   """True for a state_dict key that an NBT-BT6 hybrid switch may ADD on resume:
      * the reader parameters of an inner layer (BT6TermsInnerLayers widened): transformer_layer.B.inner.J.<reader>
      * on the flat trunk, a layer's term reads (BT6TermsLayers widened): transformer_layer.L.attention.bt6t.<reader>
      * the shared smolgen (BT6SharedSmolgen): transformer_layer.B.shared_smolgen.* and smolgenPrepLayer.*"""
+  # opacity with OpacityZeroStart (2026-12-25): AttnOpacity / MoveStreamOpacity switched on at a resume; the per-head
+  # gain is 0, so the bias is absent at insertion. Without OpacityZeroStart the bias is NOT an identity: refused.
+  if _is_opacity_key(key):
+    return bool(getattr(config, 'NetDef_OpacityZeroStart', False))
   if not getattr(config, 'NetDef_BT6Hybrid', False):
     return False
   if _is_reader_key(key):
@@ -79,10 +88,18 @@ def check_identity(model, new_keys) -> dict:
      t_edge = 0); shared smolgen: prep layer weight and bias 0 (the generator is free).
   These ARE the from-scratch initial values; the check guards against a later change of an init. Returns counts."""
   sd = model.state_dict()
-  bad, readers, smolgen = [], 0, 0
+  bad, readers, smolgen, opacity = [], 0, 0, 0
+  opacity_modules = set()
   for key in new_keys:
     value = sd[key].detach().float()
-    if _is_reader_key(key):
+    if _is_opacity_key(key):
+      # identity: gain 0 (main bias off), one_w 0 (one-blocker term off), path_in 0 (no token input); proj is free
+      opacity += 1
+      opacity_modules.add(key.rsplit(".attn_opacity.", 1)[0] + ".attn_opacity." if ".attn_opacity." in key
+                          else key.rsplit(".opac.", 1)[0] + ".opac.")
+      if (key.endswith(".gain") or key.endswith(".one_w") or key.endswith(".path_in.weight")) and float(value.abs().max()) != 0.0:
+        bad.append(key)
+    elif _is_reader_key(key):
       readers += 1
       if key.endswith(".We"):
         continue
@@ -96,7 +113,11 @@ def check_identity(model, new_keys) -> dict:
   if bad:
     raise RuntimeError(f"CheckpointResumeAllowNewParameters: new parameters are not at their identity values, the net "
                        f"would not compute what the checkpoint computed: {bad[:12]}")
-  return {"reader tensors": readers, "shared-smolgen tensors": smolgen}
+  no_gain = sorted(m for m in opacity_modules if m + "gain" not in sd)
+  if no_gain:
+    raise RuntimeError(f"CheckpointResumeAllowNewParameters: opacity modules without the zero-start gain (OpacityZeroStart): "
+                       f"{no_gain[:12]}")
+  return {"reader tensors": readers, "shared-smolgen tensors": smolgen, "opacity tensors": opacity}
 
 
 def remap_optimizer_state(optimizer, loaded_state: dict, model, new_names) -> tuple:

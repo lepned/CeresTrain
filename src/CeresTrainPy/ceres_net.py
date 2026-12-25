@@ -1736,6 +1736,7 @@ class CeresNet(nn.Module):
                       attn_opacity_query_gate = bool(getattr(config, 'NetDef_AttnOpacityQueryGate', False)),
                       attn_opacity_one_blocker = bool(getattr(config, 'NetDef_AttnOpacityOneBlocker', False)),
                       rpe_query_only = bool(getattr(config, 'NetDef_RPEQueryOnly', False)),
+                      attn_opacity_zero_start = bool(getattr(config, 'NetDef_OpacityZeroStart', False)),
                       # An NBT inner layer asked to be pre-norm is KataGo's x + sub(norm(x)):
                       # no DeepNorm residual scaling inside the block.
                       alpha=(1.0 if pre_norm else self.alpha), layerNum=i, dropout_rate=self.DROPOUT_RATE,
@@ -2585,7 +2586,8 @@ class CeresNet(nn.Module):
                                       bool(config.NetDef_MoveStreamRelations), bool(config.NetDef_MoveStreamWriteBack),
                                       edge_dim=_ms_edge,
                                       opacity=(float(getattr(config, 'NetDef_AttnOpacityScale', 4.0))
-                                               if getattr(config, 'NetDef_MoveStreamOpacity', False) else 0.0))
+                                               if getattr(config, 'NetDef_MoveStreamOpacity', False) else 0.0),
+                                      opacity_zero_start=bool(getattr(config, 'NetDef_OpacityZeroStart', False)))
       print(f'[ceres_net] MOVE STREAM: candidate-move tokens (the decoder set, M={self.move_tokens.M}) born before layer '
             f'{self.move_stream.start}, one block after each of layers {self.move_stream.start}..{self.NUM_DISTINCT_LAYERS - 1} '
             f'at width {self.move_stream.ds} ({config.NetDef_MoveStreamHeads} heads); relation terms '

@@ -257,6 +257,63 @@ def test_1224_options_and_integration():
   print('  (b2) Muon rules present for the opacity projections; the served exports refuse AttnOpacity / MoveStreamOpacity')
 
 
+# --------------------------------------------------------------------------- (b3) zero start (switch on at a resume)
+def test_zero_start():
+  import resume_new_params as rnp
+  sq = records(8)
+  full = {**OP_FULL, 'MoveStreamOpacity': True, 'OpacityZeroStart': True}
+  ctl, _ = build({**CTL, **MS})
+  make_live(ctl)                                  # a "trained" net: live stream, write-back and handover
+  net, cfg = build({**CTL, **MS, **full})
+  new = [k for k in net.state_dict() if k not in ctl.state_dict()]
+  assert new and all(_new(k) for k in new)
+  assert all(rnp.is_switch_parameter(k, cfg) for k in new)
+  res = net.load_state_dict(ctl.state_dict(), strict=False)
+  assert sorted(res.missing_keys) == sorted(new) and not res.unexpected_keys
+  counts = rnp.check_identity(net, new)
+  for mode in ('eval', 'train'):
+    getattr(ctl, mode)(); getattr(net, mode)()
+    with torch.no_grad():
+      a = [t for t in ctl(sq, None) if torch.is_tensor(t)]
+      b = [t for t in net(sq, None) if torch.is_tensor(t)]
+    assert all(torch.equal(x, y) for x, y in zip(a, b)), mode
+  # gradient at the first step: every gain (and one_w / path_in); the projections wait for their gain
+  net.train()
+  ret = [t for t in net(sq, None) if torch.is_tensor(t)]
+  sum(t.float().abs().sum() for t in ret).backward()
+  g = {n: p.grad for n, p in net.named_parameters() if _new(n)}
+  live = [n for n in g if n.endswith('.gain') or n.endswith('.one_w') or n.endswith('path_in.weight')]
+  # (path_in of the last stream block feeds only tokens nothing reads after the handover's norm -> may be 0 there)
+  dead = [n for n in live if (g[n] is None or float(g[n].abs().max()) == 0.0) and not n.endswith('path_in.weight')]
+  assert not dead, dead[:6]
+  # the gains open the bias: outputs move once they are non-zero
+  net.eval()
+  with torch.no_grad():
+    a = net(sq, None)[0].clone()
+    for n, p in net.named_parameters():
+      if n.endswith('.gain'):
+        p.fill_(1.0)
+    d = float((net(sq, None)[0] - a).abs().max())
+  assert d > 1e-4, d
+  # weight decay: gains are not decayed
+  from wd_partition import partition_weight_decay
+  decay, no_decay = partition_weight_decay(net)
+  gains = [n for n, _ in net.named_parameters() if n.endswith('.gain')]
+  assert gains and all(n in no_decay for n in gains)
+  # without OpacityZeroStart the same keys are not accepted as new at a resume, and a gain off zero is refused
+  net2, cfg2 = build({**CTL, **MS, **OP_FULL, 'MoveStreamOpacity': True})
+  assert not any(rnp.is_switch_parameter(k, cfg2) for k in net2.state_dict() if _new(k))
+  try:
+    rnp.check_identity(net, new)
+  except RuntimeError as e:
+    assert 'identity' in str(e)
+  else:
+    raise AssertionError('check_identity accepted non-zero gains')
+  print(f'  (b3) OpacityZeroStart: {len(new)} new tensors ({counts["opacity tensors"]} opacity), outputs == the loaded control '
+        f'exactly (eval + train); {len(gains)} gains have gradient at step 0 and are not decayed; gains = 1 move the '
+        f'policy by {d:.3f}; refused without the option / with a gain off zero')
+
+
 # --------------------------------------------------------------------------- (c) ONNX
 def test_onnx():
   sq = records(8)
@@ -280,6 +337,7 @@ def test_refusals():
     (v({'AttnOpacity': 1}), 'true or false'),
     (v({'RPEQueryOnly': True}), 'needs UseRPE'),
     (v({'MoveStreamOpacity': True}), 'needs MoveStream'),
+    (v({'OpacityZeroStart': True}), 'OpacityZeroStart set but'),
     (_plain_net({'AttnOpacity': True, 'SmolgenOpacity': True, 'SmolgenDimPerSquare': 16, 'SmolgenDim': 64}),
      'AttnOpacity does not combine with SmolgenOpacity'),
     (_plain_net({'UseRPE': True, 'UseRPE_V': True, 'RPEQueryOnly': True}), 'UseRPE_V false'),
@@ -307,6 +365,7 @@ if __name__ == '__main__':
   test_module_reference()
   test_nets()
   test_1224_options_and_integration()
+  test_zero_start()
   if '--no-onnx' not in sys.argv:
     test_onnx()
   test_refusals()

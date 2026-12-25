@@ -1611,6 +1611,10 @@ class Configuration:
     #   MoveStreamOpacity (bool; needs MoveStream): per stream block, the opacity of the move's own path into the
     #     token and "what blocks the line from the move's to-square" as a bias on the cross / write-back scores
     #     (scale = AttnOpacityScale).
+    #   OpacityZeroStart (bool; with AttnOpacity and / or MoveStreamOpacity): the bias is multiplied by a per-head gain
+    #     that starts at 0, so the net with the option equals the net without it at the first step. For switching
+    #     opacity on at a resume of a trained net (opt CheckpointResumeAllowNewParameters); a net trained from
+    #     scratch does not need it.
     def _op_bool(key):
       v = config_net_def.get(key, False)
       if not isinstance(v, bool):
@@ -1621,6 +1625,9 @@ class Configuration:
     self.NetDef_AttnOpacityOneBlocker = _op_bool('AttnOpacityOneBlocker')
     self.NetDef_RPEQueryOnly = _op_bool('RPEQueryOnly')
     self.NetDef_MoveStreamOpacity = _op_bool('MoveStreamOpacity')
+    self.NetDef_OpacityZeroStart = _op_bool('OpacityZeroStart')
+    if self.NetDef_OpacityZeroStart and not (self.NetDef_AttnOpacity or self.NetDef_MoveStreamOpacity):
+      raise ValueError('OpacityZeroStart set but AttnOpacity and MoveStreamOpacity are off (silent no-op refused)')
     self.NetDef_AttnOpacityScale = float(config_net_def.get('AttnOpacityScale', 4.0))
     if self.NetDef_AttnOpacityScale <= 0:
       raise ValueError(f'AttnOpacityScale must be > 0, got {self.NetDef_AttnOpacityScale}')

@@ -2263,8 +2263,9 @@ def Train():
       # '.head_mix' / '.vr_lambda' (2026-11-08): NBT head mixing / value residual, identity init (nested in every inner attention)
       # MoveStreamOpacity (opacity.py): NOT an identity on a stream that is already trained (the bias starts at
       # -scale * 0.13 per square between), so its keys are not known-new: switching it on at a resume is refused.
+      # With OpacityZeroStart (per-head gain 0) it is an identity, accepted through CheckpointResumeAllowNewParameters.
       if k.startswith('move_stream.') and '.opac.' in k and _ckpt_has_move_stream[0]:
-        return False
+        return _allow_new_params and _rnp.is_switch_parameter(k, config)
       return (k.startswith(_AUX_HEAD_PREFIXES) or '.attack_gate_' in k or '.graph_route_' in k or '.attn_out_gate.' in k
               or k.endswith('.head_mix') or k.endswith('.vr_lambda') or '.hyper_conn_inner' in k
               or k.endswith('.carry_gate') or '.carry_norm.' in k

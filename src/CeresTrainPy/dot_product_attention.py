@@ -214,7 +214,7 @@ class DotProductAttention(torch.nn.Module):
                qk_norm_learnable_scale : bool = True,
                smolgen_opacity : float = 0.0,
                attn_opacity : float = 0.0, attn_opacity_query_gate : bool = False,
-               attn_opacity_one_blocker : bool = False,
+               attn_opacity_one_blocker : bool = False, attn_opacity_zero_start : bool = False,
                rpe_query_only : bool = False) -> None:
     super().__init__()
 
@@ -287,11 +287,13 @@ class DotProductAttention(torch.nn.Module):
       assert num_tokens_q == num_tokens_kv == 64, 'AttnOpacity: 64 square tokens'
       assert not smolgen_opacity, 'AttnOpacity + SmolgenOpacity: one opacity bias per attention'
       self.attn_opacity = OpacityBias(self.d_model, num_attention_heads, float(attn_opacity),
-                                      query_gate=attn_opacity_query_gate, one_blocker=attn_opacity_one_blocker)
+                                      query_gate=attn_opacity_query_gate, one_blocker=attn_opacity_one_blocker,
+                                      zero_start=attn_opacity_zero_start)
       if not layer_num:
         print(f'[dot_product_attention] ATTN OPACITY: {self.d_model} -> {self.attn_opacity.proj.out_features} per square; '
               f'logit -= {float(attn_opacity):g} * opacity summed over the squares between; query gate '
-              f'{"ON" if attn_opacity_query_gate else "off"}; one-blocker channel {"ON" if attn_opacity_one_blocker else "off"}')
+              f'{"ON" if attn_opacity_query_gate else "off"}; one-blocker channel {"ON" if attn_opacity_one_blocker else "off"}'
+              + ('; ZERO START (per-head gain 0)' if attn_opacity_zero_start else ''))
     self.use_rope = use_rope
     self.use_nonlinear_attention = use_nonlinear_attention
     self.use_qk_norm = use_qk_norm
