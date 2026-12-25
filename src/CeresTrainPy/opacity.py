@@ -24,6 +24,13 @@ Zero start (OpacityZeroStart; for switching the bias on in a net that is already
 by a per-head gain that starts at 0, so the net computes exactly what it computed before; the gain has gradient
 from the first step (the opacity behind it is not zero) and every head chooses how much blocking it wants.
 
+Cost (the pair sums are one [B * channels, 64] x [64, 4096] product per attention, about two q.k products per head):
+  head divisor  (AttnOpacityHeadDivisor d) heads / d opacity channels, each shared by d neighbouring heads: the product
+                is d times smaller, the copy to the heads is a broadcast
+  every N       (AttnOpacityEvery N) only the layers 0, N, 2N, ... compute a bias; the layers in between reuse the
+                latest one (what blocks a line changes little from one layer to the next)
+  one blocker   its two pair sums are one product on [o2 | expm1(o2)]
+
 Initialisation: proj weight 0, opacity bias -2 (softplus = 0.13, the level the trained biases of dje's net sit at), so
 the bias starts as a pure function of the number of squares between and no random number is drawn (every other tensor
 of the net initialises as without the option).
@@ -72,11 +79,14 @@ class OpacityBias(nn.Module):
   """x [B, 64, d_in] -> the per-head attention bias [B, heads, 64 (query), 64 (key)]."""
 
   def __init__(self, d_in: int, heads: int, scale: float = 4.0, query_gate: bool = False, one_blocker: bool = False,
-               init_bias: float = -2.0, zero_start: bool = False) -> None:
+               init_bias: float = -2.0, zero_start: bool = False, head_divisor: int = 1) -> None:
     super().__init__()
-    self.heads, self.scale = int(heads), float(scale)
+    self.out_heads, self.head_divisor = int(heads), int(head_divisor)
+    assert self.head_divisor >= 1 and self.out_heads % self.head_divisor == 0, (heads, head_divisor)
+    # `heads` below = the number of opacity CHANNELS (= attention heads / head_divisor); forward expands to the heads
+    self.heads, self.scale = self.out_heads // self.head_divisor, float(scale)
     self.query_gate, self.one_blocker = bool(query_gate), bool(one_blocker)
-    # output layout: [opacity | query gate (optional) | second opacity (optional)], heads numbers each
+    # output layout: [opacity | query gate (optional) | second opacity (optional)], `heads` numbers each
     with torch.random.fork_rng(devices=[]):          # nn.Linear draws; the values are overwritten below
       self.proj = nn.Linear(d_in, self.heads * (1 + self.query_gate + self.one_blocker))
     with torch.no_grad():
@@ -85,10 +95,10 @@ class OpacityBias(nn.Module):
       if self.query_gate:
         self.proj.bias[self.heads:2 * self.heads].zero_()
     self.one_w = nn.Parameter(torch.zeros(self.heads)) if self.one_blocker else None
-    self.gain = nn.Parameter(torch.zeros(self.heads)) if zero_start else None      # OpacityZeroStart: per-head strength
+    self.gain = nn.Parameter(torch.zeros(self.heads)) if zero_start else None      # OpacityZeroStart: per-channel strength
 
   def opacity(self, x: torch.Tensor):
-    """-> (o [B, heads, 64], z [B, 64, n] the raw projection)."""
+    """-> (o [B, channels, 64], z [B, 64, n] the raw projection)."""
     z = self.proj(x)
     return opacity_of(z[..., :self.heads]).transpose(1, 2), z
 
@@ -110,10 +120,12 @@ class OpacityBias(nn.Module):
       # of these sums lands in an exponent
       with torch.autocast(device_type=x.device.type, enabled=False):
         o2 = opacity_of(z[..., -H:].float()).transpose(1, 2)
-        btw = between(x.device, torch.float32)
-        one = torch.exp(-torch.matmul(o2, btw)) * torch.matmul(torch.expm1(o2), btw)   # in [0, 1]
+        both = torch.matmul(torch.cat([o2, torch.expm1(o2)], dim=1), between(x.device, torch.float32))   # one product
+        one = torch.exp(-both[:, :H]) * both[:, H:]                                    # in [0, 1]
         one = self.one_w.float().view(1, H, 1, 1) * one.view(B, H, 64, 64)
       bias = bias + one.to(bias.dtype)
+    if self.head_divisor > 1:                                                          # channels -> heads
+      bias = bias.repeat_interleave(self.head_divisor, dim=1)
     return bias
 
 

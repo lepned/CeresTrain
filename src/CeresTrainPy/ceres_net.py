@@ -1701,6 +1701,8 @@ class CeresNet(nn.Module):
       if bool(getattr(config, 'NetDef_LayerNormScaling', False)):
         kw.update(ln_out_scale=1.0 / math.sqrt(i + 1))
       return kw
+    # AttnOpacityEvery > 1: forward hands the trunk layers one list (local to the forward) carrying the latest bias
+    self._attn_opacity_carry = int(getattr(config, 'NetDef_AttnOpacityEvery', 1) or 1) > 1
     def _make_encoder_layer(i, hidden, num_layers, num_heads=None, pre_norm=None, smolgen_off=False):
       # smolgen_off: NBT inner layers under NBTSharedSmolgen get the block's bias instead of their own generator.
       return EncoderLayer('T', num_tokens_q, num_tokens_kv,
@@ -1737,6 +1739,9 @@ class CeresNet(nn.Module):
                       attn_opacity_one_blocker = bool(getattr(config, 'NetDef_AttnOpacityOneBlocker', False)),
                       rpe_query_only = bool(getattr(config, 'NetDef_RPEQueryOnly', False)),
                       attn_opacity_zero_start = bool(getattr(config, 'NetDef_OpacityZeroStart', False)),
+                      attn_opacity_head_divisor = int(getattr(config, 'NetDef_AttnOpacityHeadDivisor', 1) or 1),
+                      attn_opacity_reuse = (int(getattr(config, 'NetDef_AttnOpacityEvery', 1) or 1) > 1
+                                            and i % int(getattr(config, 'NetDef_AttnOpacityEvery', 1) or 1) != 0),
                       # An NBT inner layer asked to be pre-norm is KataGo's x + sub(norm(x)):
                       # no DeepNorm residual scaling inside the block.
                       alpha=(1.0 if pre_norm else self.alpha), layerNum=i, dropout_rate=self.DROPOUT_RATE,
@@ -2951,6 +2956,9 @@ class CeresNet(nn.Module):
       vda_states = [flow[:, :64] if _X else flow]  # post-embedding state
     rpe_src_tensor = flow if (self.rpe_from_embedding and not self.rpe_genphase) else None  # post-embedding, pre-layer-1
     rpe_gen_biases = self._rpe_genphase_biases(flow) if (self.rpe_from_embedding and self.rpe_genphase) else None
+    # AttnOpacityEvery: one list, local to this forward, in which a trunk layer leaves its opacity bias for the next ones
+    # (passed only when the option is on: the NBT layer forms do not take the argument)
+    _op_kw = {'opacity_carry': [None]} if getattr(self, '_attn_opacity_carry', False) else {}
     # Register tokens ride at the end of the token axis through the trunk; the depth states exclude them.
     _R = self.num_registers
     if _R:
@@ -3030,6 +3038,7 @@ class CeresNet(nn.Module):
           _bt6_l = self.transformer_layer[i]
           _bt6_kw = {'bt6_terms': (_bt6_E, _bt6_e, _bt6_rs)} if getattr(_bt6_l.attention, 'bt6t', None) is not None else {}
           _bt6_kw.update(_tpl_kw)
+          _bt6_kw.update(_op_kw)
           if self.bt6h.is_site(i):
             flow, _bt6_H = _bt6_l(flow, want_logits=True, **_bt6_kw)
             _bt6_e = self.bt6h.site(i, _bt6_e, _bt6_H)
@@ -3109,7 +3118,7 @@ class CeresNet(nn.Module):
           _prb_l = _egt_bias if _prb_l is None else _prb_l + _egt_bias.to(_prb_l.dtype)
           _egt_site = self.egt.is_site(i)
           _egt_kw = {'edge_scales': _egt_scales, 'want_logits': _egt_site, 'edge_gates': self.egt.gate_args(i, _egt_e)}
-        flow = self.transformer_layer[i](flow, piece_relation_bias=_prb_l, **_tpl_kw,
+        flow = self.transformer_layer[i](flow, piece_relation_bias=_prb_l, **_tpl_kw, **_op_kw,
                                          film=None if phase_film_tensor is None else
                                               (phase_film_tensor[:, i, 0].unsqueeze(1),
                                                phase_film_tensor[:, i, 1].unsqueeze(1)),

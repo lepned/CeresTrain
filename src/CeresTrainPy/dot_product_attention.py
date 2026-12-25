@@ -215,6 +215,7 @@ class DotProductAttention(torch.nn.Module):
                smolgen_opacity : float = 0.0,
                attn_opacity : float = 0.0, attn_opacity_query_gate : bool = False,
                attn_opacity_one_blocker : bool = False, attn_opacity_zero_start : bool = False,
+               attn_opacity_head_divisor : int = 1, attn_opacity_reuse : bool = False,
                rpe_query_only : bool = False) -> None:
     super().__init__()
 
@@ -282,13 +283,17 @@ class DotProductAttention(torch.nn.Module):
     assert use_rpe or not rpe_query_only, 'RPEQueryOnly needs UseRPE'
     self.use_rpe_v = use_rpe_v
     # AttnOpacity (opacity.py): the opacity bias without a smolgen; attn_opacity = AttnOpacityScale (0 = off)
+    # AttnOpacityEvery: the net's forward hands every trunk layer one list `opacity_carry` (local to that forward, no
+    # module state); a layer that computes a bias stores it there, a layer with attn_opacity_reuse adds the latest
+    # stored one instead of computing its own.
     self.attn_opacity = None
-    if attn_opacity:
+    self.opacity_reuse = bool(attn_opacity_reuse)
+    if attn_opacity and not self.opacity_reuse:
       assert num_tokens_q == num_tokens_kv == 64, 'AttnOpacity: 64 square tokens'
       assert not smolgen_opacity, 'AttnOpacity + SmolgenOpacity: one opacity bias per attention'
       self.attn_opacity = OpacityBias(self.d_model, num_attention_heads, float(attn_opacity),
                                       query_gate=attn_opacity_query_gate, one_blocker=attn_opacity_one_blocker,
-                                      zero_start=attn_opacity_zero_start)
+                                      zero_start=attn_opacity_zero_start, head_divisor=attn_opacity_head_divisor)
       if not layer_num:
         print(f'[dot_product_attention] ATTN OPACITY: {self.d_model} -> {self.attn_opacity.proj.out_features} per square; '
               f'logit -= {float(attn_opacity):g} * opacity summed over the squares between; query gate '
@@ -706,6 +711,19 @@ class DotProductAttention(torch.nn.Module):
   # VALUE RESIDUAL (2026-11-08, NetDef NBTValueResidual; Zhou et al. 2024, arXiv 2410.17897): V_l = lambda_l * V_l +
   # (1 - lambda_l) * V_first, V_first = the V of the trunk's first inner layer (passed down by ceres_net / nbt_layer).
   # lambda init 1 => exact identity at step 0. Elementwise on V: the score path and the AV MatMul stay unchanged.
+  def opacity_bias_of(self, x, carry=None):
+    """The AttnOpacity bias this attention adds for layer input x (None without the option): its own, also stored in
+    `carry` for the layers that reuse it (AttnOpacityEvery), or the latest one stored there."""
+    if self.attn_opacity is not None:
+      ob = self.attn_opacity(x)
+      if carry is not None:
+        carry[0] = ob
+      return ob
+    if self.opacity_reuse:
+      assert carry is not None and carry[0] is not None, 'AttnOpacityEvery: no bias carried to this layer (the first layer must compute one)'
+      return carry[0]
+    return None
+
   def enable_value_residual(self, first: bool):
     assert not self.gqa, 'NBTValueResidual: not with grouped-query / narrow-QK attention'
     assert self.use_qkv and not self.use_nonlinear_attention and not self.use_diff_attention,       'NBTValueResidual: standard QKV attention only'
@@ -1126,7 +1144,7 @@ class DotProductAttention(torch.nn.Module):
               piece_relation_bias: torch.Tensor = None, rpe_src: torch.Tensor = None,
               rpe_precomputed: bool = False, vis_edge: torch.Tensor = None,
               edge_scales = None, edge_gate = None, v_first: torch.Tensor = None, return_v: bool = False,
-              bt6_terms = None) -> torch.Tensor:
+              bt6_terms = None, opacity_carry = None) -> torch.Tensor:
     # bt6_terms (config BT6NativeLayers; bt6_native_terms.py): (RelationContext, edge state, read state) for a layer
     # that carries BT6's term reads (self.bt6t); None for every other layer.
     batch_size = query.size(0)
@@ -1280,8 +1298,8 @@ class DotProductAttention(torch.nn.Module):
     # AttnOpacity (opacity.py, 2026-12-25): per-head bias from the layer input -- minus scale * the summed opacity of
     # the squares between two squares on a line. Joins the per-head bias like the vis gates; on a BT6 term layer it
     # enters the logit before the door.
-    if self.attn_opacity is not None:
-      _ob = self.attn_opacity(x)
+    _ob = self.opacity_bias_of(x, opacity_carry)
+    if _ob is not None:
       piece_relation_bias = _ob if piece_relation_bias is None else piece_relation_bias + _ob.to(piece_relation_bias.dtype)
 
     if self.use_rope:

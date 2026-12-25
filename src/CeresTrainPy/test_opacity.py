@@ -314,10 +314,71 @@ def test_zero_start():
         f'policy by {d:.3f}; refused without the option / with a gain off zero')
 
 
+# --------------------------------------------------------------------------- (b4) cheaper forms
+def test_cheaper_forms():
+  torch.manual_seed(3)
+  sq = records(8)
+  # head divisor: channel c serves heads c * d .. c * d + d - 1
+  ob = OpacityBias(16, 8, 4.0, query_gate=True, one_blocker=True, zero_start=True, head_divisor=4)
+  assert ob.proj.out_features == 2 * 3 and ob.gain.shape == (2,) and ob.one_w.shape == (2,)
+  with torch.no_grad():
+    ob.proj.weight.normal_(0, 0.5); ob.proj.bias.normal_(0, 1.0); ob.one_w.normal_(0, 1.0); ob.gain.normal_(0, 1.0)
+  b = ob(torch.randn(2, 64, 16))
+  assert b.shape == (2, 8, 64, 64)
+  assert all(torch.equal(b[:, h], b[:, h - h % 4]) for h in range(8)) and not torch.equal(b[:, 0], b[:, 4])
+  ctl, _ = build(CTL)
+  for tag, over, producers in (('divisor 4', {**OP_FULL, 'AttnOpacityHeadDivisor': 4}, 8),
+                               ('every 2', {**OP_FULL, 'AttnOpacityEvery': 2}, 4),
+                               ('every 4 + divisor 2', {**OP, 'AttnOpacityEvery': 4, 'AttnOpacityHeadDivisor': 2}, 2)):
+    net, cfg = build({**CTL, **over})
+    mods = [l.attention.attn_opacity is not None for l in net.transformer_layer]
+    assert sum(mods) == producers and mods[0], (tag, mods)
+    assert all(l.attention.opacity_reuse != m for l, m in zip(net.transformer_layer, mods)), tag
+    sd, csd = net.state_dict(), ctl.state_dict()
+    assert all(torch.equal(v, sd[k]) for k, v in csd.items()), (tag, 'control tensor drawn differently')
+    make_live(net)
+    # every layer adds a bias: with reuse, layer 1 sees layer 0's (same tensor object), a producer layer its own
+    seen = []
+    hooks = [l.attention.register_forward_pre_hook(lambda m, a, k: None, with_kwargs=True) for l in net.transformer_layer]
+    net.eval()
+    with torch.no_grad():
+      a = net(sq, None)[0].clone()
+      for n, p in net.named_parameters():
+        if _new(n) and n.endswith('proj.bias'):
+          p.add_(3.0)
+      d = float((net(sq, None)[0] - a).abs().max())
+    for h in hooks: h.remove()
+    assert d > 1e-6, (tag, d)
+    net.train()
+    ret = [t for t in net(sq, None) if torch.is_tensor(t)]
+    sum(t.float().abs().sum() for t in ret).backward()
+    dead = [n for n, p in net.named_parameters() if _new(n) and (p.grad is None or float(p.grad.abs().max()) == 0.0)]
+    assert not dead, (tag, dead[:4])
+    print(f'  (b4) {tag:20s} {producers} of 8 layers compute a bias, {n_params(net) - n_params(ctl):6,d} new params; '
+          f'controls identical; gradients reach all; opacity +3 moves the policy by {d:.3f}')
+  # the reused bias is the producer's tensor; the edge readback of a reusing layer includes it
+  from nbt_layer import NestedBottleneckLayer
+  net, _ = _build_full(_plain_net({**OP, 'AttnOpacityEvery': 2}))
+  l0, l1 = net.transformer_layer[0], net.transformer_layer[1]
+  with torch.no_grad():
+    l0.attention.attn_opacity.proj.bias.normal_(0, 1.0)
+    h = torch.randn(2, 64, net.EMBEDDING_DIM)
+    carry = [None]
+    own = l0.attention.opacity_bias_of(h, carry)
+    assert carry[0] is own and l1.attention.opacity_bias_of(h, carry) is own
+    # the layer's own forward with want_logits: the readback of a reusing layer == q.k + the carried bias
+    _, with_op = l1(h, want_logits=True, opacity_carry=carry)
+    without = NestedBottleneckLayer._raw_logits(l1, h, None, None)
+  assert float((with_op - without - own).abs().max()) < 1e-5
+  print('  (b4) a reusing layer adds the producer layer\'s bias (same tensor); its edge readback includes it')
+
+
 # --------------------------------------------------------------------------- (c) ONNX
 def test_onnx():
   sq = records(8)
-  for tag, over in (('bt6+all', ARMS['bt6+all']), ('rpe-q+op', _plain_net({**RPE_ARM, 'AttnOpacityOneBlocker': True}))):
+  for tag, over in (('bt6+all', ARMS['bt6+all']), ('rpe-q+op', _plain_net({**RPE_ARM, 'AttnOpacityOneBlocker': True})),
+                    ('rpe-q+cheap', _plain_net({**RPE_ARM, 'AttnOpacityOneBlocker': True, 'AttnOpacityEvery': 2,
+                                               'AttnOpacityHeadDivisor': 4}))):
     net, _ = (_build_full if tag.startswith('rpe') else build)(over)
     make_live(net)
     net.eval()
@@ -338,6 +399,9 @@ def test_refusals():
     (v({'RPEQueryOnly': True}), 'needs UseRPE'),
     (v({'MoveStreamOpacity': True}), 'needs MoveStream'),
     (v({'OpacityZeroStart': True}), 'OpacityZeroStart set but'),
+    (v({'AttnOpacityEvery': 2}), 'AttnOpacity is off'),
+    (v({'AttnOpacity': True, 'AttnOpacityHeadDivisor': 3}), 'must divide NumHeads'),
+    (v({'AttnOpacity': True, 'AttnOpacityEvery': 0}), 'integer >= 1'),
     (_plain_net({'AttnOpacity': True, 'SmolgenOpacity': True, 'SmolgenDimPerSquare': 16, 'SmolgenDim': 64}),
      'AttnOpacity does not combine with SmolgenOpacity'),
     (_plain_net({'UseRPE': True, 'UseRPE_V': True, 'RPEQueryOnly': True}), 'UseRPE_V false'),
@@ -366,6 +430,7 @@ if __name__ == '__main__':
   test_nets()
   test_1224_options_and_integration()
   test_zero_start()
+  test_cheaper_forms()
   if '--no-onnx' not in sys.argv:
     test_onnx()
   test_refusals()

@@ -41,6 +41,7 @@ class EncoderLayer(torch.nn.Module):
                 attn_opacity : float = 0.0, attn_opacity_query_gate : bool = False,
                 attn_opacity_one_blocker : bool = False, rpe_query_only : bool = False,
                 attn_opacity_zero_start : bool = False,
+                attn_opacity_head_divisor : int = 1, attn_opacity_reuse : bool = False,
                 smoe_mode : str = 'None', smoe_num_experts : int = 0,
                 smoe_expert_input_dim : int = 0,
                 alpha : float = 1, layerNum : int = 0, dropout_rate : float = 0,
@@ -117,7 +118,9 @@ class EncoderLayer(torch.nn.Module):
                                          **({'smolgen_opacity': smolgen_opacity} if smolgen_opacity else {}),
                                          **({'attn_opacity': attn_opacity, 'attn_opacity_query_gate': attn_opacity_query_gate,
                                              'attn_opacity_one_blocker': attn_opacity_one_blocker,
-                                             'attn_opacity_zero_start': attn_opacity_zero_start} if attn_opacity else {}),
+                                             'attn_opacity_zero_start': attn_opacity_zero_start,
+                                             'attn_opacity_head_divisor': attn_opacity_head_divisor,
+                                             'attn_opacity_reuse': attn_opacity_reuse} if attn_opacity else {}),
                                          **({'rpe_query_only': True} if rpe_query_only else {}),
                                          **({'gqa_kv_heads': gqa_kv_heads, 'gqa_qk_dim': gqa_qk_dim, 'gqa_v_dim': gqa_v_dim,
                                              'qkv_bias': qkv_bias, 'qk_norm_eps': qk_norm_eps}
@@ -193,7 +196,8 @@ class EncoderLayer(torch.nn.Module):
               vis_edge: torch.Tensor = None,
               edge_scales = None, edge_gate = None, v_first: torch.Tensor = None,
               return_v: bool = False, return_branch: bool = False, bt6_terms = None,
-              want_logits: bool = False, tpl_pos: torch.Tensor = None) -> Tuple[torch.Tensor, torch.Tensor]:
+              want_logits: bool = False, tpl_pos: torch.Tensor = None,
+              opacity_carry = None) -> Tuple[torch.Tensor, torch.Tensor]:
     # tpl_pos (TemplatesPieceQuery / TemplatesPieceKey, attn_templates.py): the position's piece maps [B, 64, T, 64],
     # gathered once per forward by the net; None = plain templates (the control path, unchanged).
     # want_logits (BT6 edge site after this layer on a FLAT trunk, ceres_net BT6TermsLayers): also return the layer's
@@ -217,11 +221,11 @@ class EncoderLayer(torch.nn.Module):
         else:
           tb = self.tmix(attn_input, tpl_pos)
         piece_relation_bias = tb if piece_relation_bias is None else piece_relation_bias + tb.to(piece_relation_bias.dtype)
-      attn_output = self.attention(attn_input, attn_input, attn_input, x, piece_relation_bias=piece_relation_bias, rpe_src=rpe_src, rpe_precomputed=rpe_precomputed, vis_edge=vis_edge, edge_scales=edge_scales, edge_gate=edge_gate, v_first=v_first, return_v=return_v, bt6_terms=bt6_terms)
+      attn_output = self.attention(attn_input, attn_input, attn_input, x, opacity_carry=opacity_carry, piece_relation_bias=piece_relation_bias, rpe_src=rpe_src, rpe_precomputed=rpe_precomputed, vis_edge=vis_edge, edge_scales=edge_scales, edge_gate=edge_gate, v_first=v_first, return_v=return_v, bt6_terms=bt6_terms)
     else:
       assert self.tmix is None, 'AttnTemplates on a plain encoder layer need pre-norm'
       assert tpl_pos is None, 'TemplatesPiece*: pre-norm only'
-      attn_output = self.attention(x, x, x, x, piece_relation_bias=piece_relation_bias, rpe_src=rpe_src, rpe_precomputed=rpe_precomputed, vis_edge=vis_edge, edge_scales=edge_scales, edge_gate=edge_gate, v_first=v_first, return_v=return_v, bt6_terms=bt6_terms)
+      attn_output = self.attention(x, x, x, x, opacity_carry=opacity_carry, piece_relation_bias=piece_relation_bias, rpe_src=rpe_src, rpe_precomputed=rpe_precomputed, vis_edge=vis_edge, edge_scales=edge_scales, edge_gate=edge_gate, v_first=v_first, return_v=return_v, bt6_terms=bt6_terms)
     v_out = None
     if return_v:
       attn_output, v_out = attn_output
@@ -292,7 +296,11 @@ class EncoderLayer(torch.nn.Module):
       assert not (return_branch or return_v or edge_scales is not None or edge_gate is not None),           'want_logits: not combined with return_branch / return_v / EGT edge scales or gates'
       # _raw_logits recomputes Q / K from x through this layer's own ln1 (pre-norm) and qkv / QK-norm (one extra qkv
       # GEMM per site, as on NBT): the attention's fused score path and its signature stay unchanged
-      return out2, NestedBottleneckLayer._raw_logits(self, x, piece_relation_bias, None)
+      _prb = piece_relation_bias
+      if getattr(self.attention, 'opacity_reuse', False):
+        # AttnOpacityEvery: this layer added the carried bias, so the readback gets it too
+        _prb = opacity_carry[0] if _prb is None else _prb + opacity_carry[0].to(_prb.dtype)
+      return out2, NestedBottleneckLayer._raw_logits(self, x, _prb, None)
     if return_branch:
       br = attn_output + mlp_output if self.ffn_hidden_size > 0 else attn_output
       return (br, v_out) if return_v else br

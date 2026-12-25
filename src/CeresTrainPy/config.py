@@ -1611,6 +1611,10 @@ class Configuration:
     #   MoveStreamOpacity (bool; needs MoveStream): per stream block, the opacity of the move's own path into the
     #     token and "what blocks the line from the move's to-square" as a bias on the cross / write-back scores
     #     (scale = AttnOpacityScale).
+    #   AttnOpacityHeadDivisor (int, default 1): heads / d opacity channels, each shared by d neighbouring heads (the
+    #     pair-sum product is d times smaller).
+    #   AttnOpacityEvery (int, default 1): only the trunk layers 0, N, 2N, ... compute a bias; the layers in between
+    #     reuse the latest one. Flat trunks only (NBTInnerLayers 0).
     #   OpacityZeroStart (bool; with AttnOpacity and / or MoveStreamOpacity): the bias is multiplied by a per-head gain
     #     that starts at 0, so the net with the option equals the net without it at the first step. For switching
     #     opacity on at a resume of a trained net (opt CheckpointResumeAllowNewParameters); a net trained from
@@ -1625,6 +1629,18 @@ class Configuration:
     self.NetDef_AttnOpacityOneBlocker = _op_bool('AttnOpacityOneBlocker')
     self.NetDef_RPEQueryOnly = _op_bool('RPEQueryOnly')
     self.NetDef_MoveStreamOpacity = _op_bool('MoveStreamOpacity')
+    for _k in ('AttnOpacityHeadDivisor', 'AttnOpacityEvery'):
+      _v = config_net_def.get(_k, 1)
+      if isinstance(_v, bool) or not isinstance(_v, int) or _v < 1:
+        raise ValueError(f'{_k} must be an integer >= 1, got {_v!r}')
+      if _v > 1 and not self.NetDef_AttnOpacity:
+        raise ValueError(f'{_k} set but AttnOpacity is off (silent no-op refused)')
+    self.NetDef_AttnOpacityHeadDivisor = int(config_net_def.get('AttnOpacityHeadDivisor', 1))
+    self.NetDef_AttnOpacityEvery = int(config_net_def.get('AttnOpacityEvery', 1))
+    if int(config_net_def.get('NumHeads', 1)) % self.NetDef_AttnOpacityHeadDivisor != 0:
+      raise ValueError(f'AttnOpacityHeadDivisor {self.NetDef_AttnOpacityHeadDivisor} must divide NumHeads')
+    if self.NetDef_AttnOpacityEvery > 1 and int(config_net_def.get('NBTInnerLayers', 0) or 0) > 0:
+      raise ValueError('AttnOpacityEvery needs a flat trunk (NBTInnerLayers 0)')
     self.NetDef_OpacityZeroStart = _op_bool('OpacityZeroStart')
     if self.NetDef_OpacityZeroStart and not (self.NetDef_AttnOpacity or self.NetDef_MoveStreamOpacity):
       raise ValueError('OpacityZeroStart set but AttnOpacity and MoveStreamOpacity are off (silent no-op refused)')
