@@ -52,8 +52,15 @@ MS_MASK = -1e4
 
 
 class MoveStreamBlock(nn.Module):
-  def __init__(self, ds: int, s_dim: int, heads: int, ffn_mult: int, norm_type: str, relations: bool, write_back: bool):
+  def __init__(self, ds: int, s_dim: int, heads: int, ffn_mult: int, norm_type: str, relations: bool, write_back: bool,
+               opacity: float = 0.0):
     super().__init__()
+    # MoveStreamOpacity (opacity.py, 2026-12-25; opacity = the scale, 0 = off): the opacity of the move's own path into
+    # the token, and "what blocks the line from the move's to-square" as a bias on the cross / write-back scores
+    self.opac = None
+    if opacity:
+      from opacity import MoveOpacity
+      self.opac = MoveOpacity(s_dim, heads, ds, float(opacity))      # zero / constant init, no RNG draw
     assert ds % heads == 0, f'MoveStreamDim {ds} must be divisible by MoveStreamHeads {heads}'
     self.h, self.dk = heads, ds // heads
     self.scale = self.dk ** -0.5
@@ -155,14 +162,21 @@ class MoveStreamBlock(nn.Module):
     B, _, T, _ = o.shape
     return o.transpose(1, 2).reshape(B, T, self.h * self.dk)
 
-  def forward(self, x, flow, key_bias, any_valid, R=None):
+  def forward(self, x, flow, key_bias, any_valid, R=None, ft=None):
     """x [B, M, d_s] move tokens, flow [B, 64, S] squares after the trunk layer, key_bias [B, 1, 1, M] (-1e4 on invalid
     tokens), any_valid [B] bool, R [B, M, 6, 64] relation masks or None -> (x', flow')."""
     fn = self.ln_s(flow)
+    ob = None                                                                  # opacity bias [B, h, M, 64]
+    if self.opac is not None:
+      assert ft is not None, 'MoveStreamOpacity: the from / to squares of the tokens are missing'
+      path, ob = self.opac(fn, ft[0], ft[1])
+      x = x + path.to(x.dtype)
     # 1 cross
     qh = self._heads(self.xq(self.ln1(x)))
     k, v = self.xkv(fn).chunk(2, dim=-1)
     bias = self.rel_x.bias(qh, R) if (self.rel_x is not None and R is not None) else None
+    if ob is not None:
+      bias = ob if bias is None else bias + ob.to(bias.dtype)
     qmask = key_bias.transpose(2, 3)                                          # [B, 1, M, 1]: invalid move queries
     x = x + self.xproj(self._attn(qh, self._heads(k), self._heads(v), bias, slot=0, qmask=qmask))
     # 2 self
@@ -179,6 +193,8 @@ class MoveStreamBlock(nn.Module):
       bias = key_bias
       if self.rel_w is not None and R is not None:
         bias = bias.to(kh.dtype) + self.rel_w.bias(kh, R).transpose(2, 3)    # [B, h, 64, M]
+      if ob is not None:
+        bias = bias.to(kh.dtype) + ob.transpose(2, 3).to(kh.dtype)
       o = self._attn(self._heads(self.wq(fn)), kh, self._heads(v), bias, slot=2, kmask=key_bias)
       # a board without candidates: every key is masked, the softmax is uniform garbage -> zero
       flow = flow + (self.wo(o) * any_valid.to(o.dtype).reshape(-1, 1, 1)).to(flow.dtype)
@@ -216,7 +232,7 @@ class MoveStream(nn.Module):
   """begin(dec, squares13, flow, edge) -> state; step(i, flow, state) -> (flow, state); handover(state) -> [B, M, dm]."""
 
   def __init__(self, s_dim: int, ds: int, heads: int, ffn_mult: int, norm_type: str, start: int, num_layers: int,
-               dec_dm: int, relations: bool, write_back: bool, edge_dim: int = 0):
+               dec_dm: int, relations: bool, write_back: bool, edge_dim: int = 0, opacity: float = 0.0):
     super().__init__()
     self.start, self.num_layers, self.ds = int(start), int(num_layers), int(ds)
     assert 0 <= self.start < self.num_layers, (start, num_layers)
@@ -229,7 +245,8 @@ class MoveStream(nn.Module):
     if self.relations:
       from move_relations import MoveRelations
       self.mrel = MoveRelations(ds, counts=True)         # buffers + the zero-init count table
-    self.blocks = nn.ModuleDict({str(l): MoveStreamBlock(ds, s_dim, heads, ffn_mult, norm_type, relations, write_back)
+    self.blocks = nn.ModuleDict({str(l): MoveStreamBlock(ds, s_dim, heads, ffn_mult, norm_type, relations, write_back,
+                                                         opacity=opacity)
                                  for l in range(self.start, self.num_layers)})
     self.out_ln = make_norm(norm_type, ds)
     self.ho = nn.Linear(ds, dec_dm, bias=False)           # the zero-init handover projection
@@ -263,11 +280,11 @@ class MoveStream(nn.Module):
       R = self.mrel.masks(squares13, fr, to, valid)                             # [B, M, 6, 64] float32, no gradient
       x = x + self.mrel.count_embed(R, x.dtype)
     key_bias = ((~valid).to(fn.dtype) * MS_MASK).reshape(B, 1, 1, M)
-    return {'x': x, 'sel': sel, 'valid': valid, 'cand': cand, 'E': E, 'R': R, 'key_bias': key_bias,
+    return {'x': x, 'sel': sel, 'valid': valid, 'cand': cand, 'E': E, 'R': R, 'key_bias': key_bias, 'ft': (fr, to),
             'any_valid': valid.any(dim=1), 'R_x': None if R is None else R.to(x.dtype)}   # R_x: cast once for all blocks
 
   def step(self, i: int, flow, st):
-    x, flow = self.blocks[str(i)](st['x'], flow, st['key_bias'], st['any_valid'], st['R_x'])
+    x, flow = self.blocks[str(i)](st['x'], flow, st['key_bias'], st['any_valid'], st['R_x'], st['ft'])
     st['x'] = x
     return flow, st
 

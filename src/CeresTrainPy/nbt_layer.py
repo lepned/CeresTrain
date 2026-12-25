@@ -473,6 +473,9 @@ class NestedBottleneckLayer(torch.nn.Module):
     s = torch.matmul(Q, K.transpose(-1, -2)) / math.sqrt(dk)
     if piece_relation_bias is not None:
       s = s + piece_relation_bias.to(s.dtype)
+    if getattr(att, 'attn_opacity', None) is not None:
+      # AttnOpacity (opacity.py): the attention adds this bias from its own input; the readback must see it too
+      s = s + att.attn_opacity(inp).to(s.dtype)
     if edge_gate is not None:
       _gb = edge_gate_bias(Q, K, edge_gate)
       if _gb is not None:

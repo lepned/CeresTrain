@@ -57,6 +57,9 @@ def _maybe_wrap_lora(layer, layer_num=None):
 # smolgenPrepLayer in ceres_net.py) when CERES_LORA_SMOLGEN_RANK_DIV>0.
 # Not subject to LAYER_MIN/MAX gating — smolgen is a network-wide attention
 # bias mechanism, restricting it per-layer doesn't have a clean meaning.
+from opacity import OpacityBias, between as opacity_between_matrix, opacity_of   # the fixed "squares between" geometry
+
+
 def _maybe_wrap_smolgen_lora(layer):
     n = int(os.environ.get("CERES_LORA_SMOLGEN_RANK_DIV", "0") or "0")
     return LoRALinear(layer, n, True) if n > 0 else layer
@@ -208,7 +211,11 @@ class DotProductAttention(torch.nn.Module):
                smol_static_mode : int = 0, smol_static_bank = None, smol_rel_bins = None,
                gqa_kv_heads : int = 0, gqa_qk_dim : int = 0, gqa_v_dim : int = 0,
                qkv_bias : bool = False, qk_norm_eps : float = 1e-6,
-               qk_norm_learnable_scale : bool = True) -> None:
+               qk_norm_learnable_scale : bool = True,
+               smolgen_opacity : float = 0.0,
+               attn_opacity : float = 0.0, attn_opacity_query_gate : bool = False,
+               attn_opacity_one_blocker : bool = False,
+               rpe_query_only : bool = False) -> None:
     super().__init__()
 
     self.num_tokens_q = num_tokens_q
@@ -271,7 +278,20 @@ class DotProductAttention(torch.nn.Module):
                         or (self.smol_basis_k > 0 and smol_basis_bank is not None)
                         or (self.smol_static_mode > 0 and smol_static_bank is not None))    
     self.use_rpe = use_rpe
+    self.rpe_query_only = bool(rpe_query_only)
+    assert use_rpe or not rpe_query_only, 'RPEQueryOnly needs UseRPE'
     self.use_rpe_v = use_rpe_v
+    # AttnOpacity (opacity.py): the opacity bias without a smolgen; attn_opacity = AttnOpacityScale (0 = off)
+    self.attn_opacity = None
+    if attn_opacity:
+      assert num_tokens_q == num_tokens_kv == 64, 'AttnOpacity: 64 square tokens'
+      assert not smolgen_opacity, 'AttnOpacity + SmolgenOpacity: one opacity bias per attention'
+      self.attn_opacity = OpacityBias(self.d_model, num_attention_heads, float(attn_opacity),
+                                      query_gate=attn_opacity_query_gate, one_blocker=attn_opacity_one_blocker)
+      if not layer_num:
+        print(f'[dot_product_attention] ATTN OPACITY: {self.d_model} -> {self.attn_opacity.proj.out_features} per square; '
+              f'logit -= {float(attn_opacity):g} * opacity summed over the squares between; query gate '
+              f'{"ON" if attn_opacity_query_gate else "off"}; one-blocker channel {"ON" if attn_opacity_one_blocker else "off"}')
     self.use_rope = use_rope
     self.use_nonlinear_attention = use_nonlinear_attention
     self.use_qk_norm = use_qk_norm
@@ -621,11 +641,13 @@ class DotProductAttention(torch.nn.Module):
       assert self.use_qkv, "rpe requires use_qkv"
       self.wrapped_rpe_factor_shared = ParameterWrapper(rpe_factor_shared) # wrap so shared layer is not re-registered
       self.rpe_q = torch.nn.Parameter(torch.zeros(self.d_k * self.attention_multiplier * self.num_heads, RPE_INNER_DIM * RPE_INNER_DIM))
-      self.rpe_k = torch.nn.Parameter(torch.zeros(self.d_k * self.attention_multiplier * self.num_heads, RPE_INNER_DIM * RPE_INNER_DIM))
+      # RPEQueryOnly (2026-12-25; dje's "query-term RPE"): only the query term q_i . rpe_q[i, j]; no key term
+      self.rpe_k = None if self.rpe_query_only else torch.nn.Parameter(torch.zeros(self.d_k * self.attention_multiplier * self.num_heads, RPE_INNER_DIM * RPE_INNER_DIM))
       self.rpe_v = torch.nn.Parameter(torch.zeros(self.d_k * self.attention_multiplier * self.num_heads, RPE_INNER_DIM * RPE_INNER_DIM)) if self.use_rpe_v else None
 
       torch.nn.init.kaiming_uniform_(self.rpe_q, a=0.1)
-      torch.nn.init.kaiming_uniform_(self.rpe_k, a=0.1)
+      if self.rpe_k is not None:
+        torch.nn.init.kaiming_uniform_(self.rpe_k, a=0.1)
       if self.use_rpe_v:
         torch.nn.init.kaiming_uniform_(self.rpe_v, a=0.1)
 
@@ -635,7 +657,29 @@ class DotProductAttention(torch.nn.Module):
 
     if self.use_smolgen and smolgenPrepLayer is not None:   # smolbasis-modus lager INGEN sm-lag
       self.wrapped_smolgen_prep_layer = LinearWrapper(smolgenPrepLayer) # wrap so shared layer is not re-registered
-      self.sm1 = _maybe_wrap_smolgen_lora(torch.nn.Linear(self.d_model, smolgen_per_square_dim))
+      # SmolgenOpacity (config, 2026-12-24; smolgen_opacity = SmolgenOpacityScale, 0 = off): num_heads extra outputs
+      # of sm1 per square = how strongly the square blocks each head (softplus, >= 0). calc_smolgen subtracts, for
+      # every pair of squares on a common line, scale * the summed opacity of the squares strictly between them.
+      self.smolgen_opacity = float(smolgen_opacity)
+      if self.smolgen_opacity:
+        assert smolgen_delta_rank == 0, 'SmolgenOpacity + SmolgenDeltaRank unsupported'
+        assert num_tokens_q == num_tokens_kv == 64, 'SmolgenOpacity: 64 square tokens'
+        if not layer_num:
+          print(f'[dot_product_attention] SMOLGEN OPACITY: sm1 {self.d_model} -> {smolgen_per_square_dim} + {num_attention_heads} '
+                f'(softplus, one per head); logit -= {self.smolgen_opacity:g} * opacity summed over the squares between')
+      # (with SmolgenOpacity: the plain sm1 is drawn first -- the control's draws -- and the num_heads opacity rows are
+      # added from a forked stream, so every other tensor of the net starts as in the smolgen net without opacity)
+      _sm1 = torch.nn.Linear(self.d_model, smolgen_per_square_dim)
+      if self.smolgen_opacity:
+        with torch.random.fork_rng(devices=[]):
+          _wide = torch.nn.Linear(self.d_model, smolgen_per_square_dim + num_attention_heads)
+        with torch.no_grad():
+          _wide.weight[:smolgen_per_square_dim].copy_(_sm1.weight)
+          _wide.bias[:smolgen_per_square_dim].copy_(_sm1.bias)
+          # start nearly transparent (softplus(-2) = 0.13); the trained biases in dje's net sit around -2
+          _wide.bias[smolgen_per_square_dim:].fill_(-2.0)
+        _sm1 = _wide
+      self.sm1 = _maybe_wrap_smolgen_lora(_sm1)
       self.sm2 = _maybe_wrap_smolgen_lora(torch.nn.Linear(num_tokens_q * smolgen_per_square_dim, smolgen_intermediate_dim))
       self.ln1 = make_norm(norm_type, smolgen_intermediate_dim, eps=layernorm_eps)
       self.sm3 = _maybe_wrap_smolgen_lora(torch.nn.Linear(smolgen_intermediate_dim, num_attention_heads * smolgen_intermediate_dim // smolgen_head_divisor))
@@ -898,8 +942,9 @@ class DotProductAttention(torch.nn.Module):
       rpe_q = self.rpe_q @ self.rpeFactorShared
       rpe_q = rpe_q.reshape(self.d_k * self.attention_multiplier, self.num_heads, 64, 64)
 
-      rpe_k = self.rpe_k @ self.rpeFactorShared
-      rpe_k = rpe_k.reshape(self.d_k * self.attention_multiplier, self.num_heads, 64, 64)
+      if self.rpe_k is not None:
+        rpe_k = self.rpe_k @ self.rpeFactorShared
+        rpe_k = rpe_k.reshape(self.d_k * self.attention_multiplier, self.num_heads, 64, 64)
       
       # RPE-from-embedding experiment (2026-08): when Q_rpe/K_rpe are supplied
       # (projections of the LAYER-0 embedding through this layer's own qkv
@@ -910,7 +955,8 @@ class DotProductAttention(torch.nn.Module):
       _Qr = Q if Q_rpe is None else Q_rpe
       _Kr = K if K_rpe is None else K_rpe
       scores = scores + einsum(_Qr, rpe_q, "b h q d, d h q k->b h q k")
-      scores = scores + einsum(_Kr, rpe_k, "b h k d, d h q k->b h q k")
+      if self.rpe_k is not None:
+        scores = scores + einsum(_Kr, rpe_k, "b h k d, d h q k->b h q k")
       # consider using scaling below as (3 * self.d_k) due to extra terms
        
     if self.use_qkv:
@@ -1023,6 +1069,11 @@ class DotProductAttention(torch.nn.Module):
       _t = torch.matmul(_c.transpose(0, 1), _bank).transpose(0, 1)           # [B,H,4096]
       return _t.reshape(-1, self.num_heads, self.num_tokens_q, self.num_tokens_q)
     smolgen = self.sm1(x)
+    opacity = None
+    if getattr(self, 'smolgen_opacity', 0.0):
+      # [B, T, heads] -> [B, heads, T]: for each head, how opaque every square is (>= 0)
+      opacity = opacity_of(smolgen[:, :, self.smolgen_per_square_dim:]).transpose(1, 2)
+      smolgen = smolgen[:, :, :self.smolgen_per_square_dim]
     smolgen = smolgen.reshape(-1, self.num_tokens_q * self.smolgen_per_square_dim)
 
     smolgen = self.sm2(smolgen)
@@ -1042,6 +1093,9 @@ class DotProductAttention(torch.nn.Module):
       delta = self.smolgen_delta(smolgen)  # [B, H, T, T]
 
     smolgen = self.smolgenPrepLayer(smolgen)
+    if opacity is not None:
+      # [B, heads, 64] @ [64, 4096]: per pair of squares, the summed opacity of the squares between them
+      smolgen = smolgen - self.smolgen_opacity * torch.matmul(opacity.to(smolgen.dtype), opacity_between_matrix(smolgen.device, smolgen.dtype))
     smolgen = smolgen.reshape(-1, self.num_heads, self.num_tokens_q, self.num_tokens_q)
 
     if self.use_smolgen_delta:
@@ -1220,6 +1274,13 @@ class DotProductAttention(torch.nn.Module):
         vis_gate_bias = terms[0] if len(terms) == 1 else terms[0] + terms[1]
       piece_relation_bias = vis_gate_bias if piece_relation_bias is None \
           else piece_relation_bias + vis_gate_bias
+
+    # AttnOpacity (opacity.py, 2026-12-25): per-head bias from the layer input -- minus scale * the summed opacity of
+    # the squares between two squares on a line. Joins the per-head bias like the vis gates; on a BT6 term layer it
+    # enters the logit before the door.
+    if self.attn_opacity is not None:
+      _ob = self.attn_opacity(x)
+      piece_relation_bias = _ob if piece_relation_bias is None else piece_relation_bias + _ob.to(piece_relation_bias.dtype)
 
     if self.use_rope:
       # Apply rotation to Q and K (not V). Position info is intrinsic to

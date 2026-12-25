@@ -139,6 +139,19 @@ def _refuse_unexported_blocks(net, who: str) -> None:
     found.append("SideRegisters")
   if getattr(net, "lookahead", None) is not None:
     found.append("Lookahead")
+  # 2026-12-25: the opacity biases and the 12-24 embedding options are not in the served programs
+  _layers = list(getattr(net, "transformer_layer", []))
+  if any(getattr(getattr(layer, "attention", None), "attn_opacity", None) is not None for layer in _layers):
+    found.append("AttnOpacity")
+  if any(float(getattr(getattr(layer, "attention", None), "smolgen_opacity", 0.0) or 0.0) for layer in _layers):
+    found.append("SmolgenOpacity")
+  _ms = getattr(net, "move_stream", None)
+  if _ms is not None and any(getattr(b, "opac", None) is not None for b in _ms.blocks.values()):
+    found.append("MoveStreamOpacity")
+  if getattr(net, "globalPreprocess", None) is not None:
+    found.append("GlobalPreprocessDim")
+  if getattr(net, "embedFFN1", None) is not None:
+    found.append("EmbeddingFFNMultiplier")
   if found:
     raise NotImplementedError(f"{who}: not exported: {', '.join(found)}")
 

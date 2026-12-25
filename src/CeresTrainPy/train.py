@@ -818,6 +818,8 @@ def Train():
       if p.ndim != 2: return False              # Muon handles exactly-2-D matrices (its ctor asserts); norms/biases and any >=3-D exotic go AdamW
       if _bt6_no_muon(n): return False          # BT6 hybrid reader tables / output gate / bt6h.* container: AdamW
       if '.tmix.' in n: return False            # AttnTemplates mixers: coupling partner of the zero-init tables (gradient ~0 while the tables are ~0), AdamW
+      if 'attn_opacity.' in n or '.opac.' in n: return False   # opacity projections (opacity.py): zero-init logit scorers like mod_router, AdamW
+      if 'globalPreprocess' in n: return False  # whole-board input projection (GlobalPreprocessDim): the class of the embedding, AdamW
       if 'embedding' in n: return False         # lookup-table-like: AdamW
       if 'square_features.' in n: return False  # SquareFeatures table [1735, D]: zero-init lookup table, AdamW
       if 'fry_policy.' in n: return False       # PolicyHeadFry: from / to / promotion projections ARE the final policy layer, AdamW
@@ -888,6 +890,7 @@ def Train():
               and 'mod_router' not in n and 'head_mix' not in n and 'hyper_conn' not in n and 'lora' not in n.lower()
               and 'moe_router' not in n  # FFN MoE router [E, D] (ffn_moe.py): logit scorer like mod_router, AdamW
               and '.tmix.' not in n      # AttnTemplates mixers (attn_templates.py): AdamW, see _use_muon_final_only
+              and 'attn_opacity.' not in n and '.opac.' not in n   # opacity projections (opacity.py): AdamW
               and not _bt6_no_muon(n))
     def _use_muon_ffn_only(n, p):
       # Kovax-partisjon (2026-08-20, "Nadam for Attention and muon for FFN",
@@ -2253,10 +2256,15 @@ def Train():
     import resume_new_params as _rnp
     _allow_new_params = bool(getattr(config, 'Opt_CheckpointResumeAllowNewParameters', False))
     _resume_new_names = []     # state_dict keys that are new on this resume (kept optimizer state for all others)
+    _ckpt_has_move_stream = [any(k.startswith('move_stream.') for k in loaded['model'])]   # (a list: read inside _is_aux_key)
     def _is_aux_key(k):
       # '.attn_out_gate.' (2026-09-14): gated attention output enabled on warm start — nested in every layer's
       # attention; NOT a zero-effect init (gate = sigmoid(bias) != 1), so the fold below makes it exact.
       # '.head_mix' / '.vr_lambda' (2026-11-08): NBT head mixing / value residual, identity init (nested in every inner attention)
+      # MoveStreamOpacity (opacity.py): NOT an identity on a stream that is already trained (the bias starts at
+      # -scale * 0.13 per square between), so its keys are not known-new: switching it on at a resume is refused.
+      if k.startswith('move_stream.') and '.opac.' in k and _ckpt_has_move_stream[0]:
+        return False
       return (k.startswith(_AUX_HEAD_PREFIXES) or '.attack_gate_' in k or '.graph_route_' in k or '.attn_out_gate.' in k
               or k.endswith('.head_mix') or k.endswith('.vr_lambda') or '.hyper_conn_inner' in k
               or k.endswith('.carry_gate') or '.carry_norm.' in k

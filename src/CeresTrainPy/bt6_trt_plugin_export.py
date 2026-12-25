@@ -975,6 +975,11 @@ def main(argv=None) -> int:
   if a.step == "params":
     print(dump_params(a.net, a.out)); return 0
   m = onnx.load(a.onnx_in)
+  # 2026-12-25: the plugins know no opacity bias (opacity.py); the rewrites would prune its subgraph and serve the net
+  # without it
+  _op = sorted({k for n in m.graph.node for k in ("attn_opacity", ".opac'") if k in _scope(n)})
+  if _op:
+    raise NotImplementedError(f"bt6_trt_plugin_export: the net has an opacity bias ({', '.join(_op)}): not in the plugins")
   if a.step in ("terms", "sites"):
     P = dict(np.load(a.params))
     msg = (terms_attention if a.step == "terms" else prologue_sites)(m, P)

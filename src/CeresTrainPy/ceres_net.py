@@ -207,6 +207,9 @@ class CeresNet(nn.Module):
     #   SquareFeatures: 23 summed rows of a zero-init table per square, added to the (64-square part of the) embedding.
     self.fry_input = None
     self.fry_extra = 0
+    self.global_preprocess_dim = 0      # GlobalPreprocessDim (set below when on)
+    self.globalPreprocess = None
+    self.embedFFN1 = None               # EmbeddingFFNMultiplier (set below when on)
     self._fry_tokens_override = None      # tests / weight-parity only: feed the 70 token ids directly
     if bool(getattr(config, 'NetDef_FryInput', False)):
       from fry_input import FryInput, NUM_META
@@ -223,8 +226,39 @@ class CeresNet(nn.Module):
             f'inside forward; token [81] + position [70] embedding, no Linear embedding / embedding norm; the 6 metadata '
             f'tokens run through the trunk (templates 0 on their rows / columns), heads read the 64 square states')
     else:
-      self.embedding_layer = nn.Linear(TOTAL_INPUT_FEATURES_PER_SQUARE + self.prior_state_dim, self.EMBEDDING_DIM)
+      # GlobalPreprocessDim (config, 2026-12-24): one Linear over the 13 piece planes of all 64 squares gives every
+      # square _gp_dim numbers about the whole board, appended to its record before the embedding.
+      _gp_dim = int(getattr(config, 'NetDef_GlobalPreprocessDim', 0) or 0)
+      if _gp_dim > 0:
+        self.global_preprocess_dim = _gp_dim
+        with torch.random.fork_rng(devices=[]):    # no draw from the net's own stream (arm pairs with its control)
+          self.globalPreprocess = nn.Linear(NUM_TOKENS_INPUT * 13, NUM_TOKENS_INPUT * _gp_dim)
+        print(f'[ceres_net] GLOBAL PREPROCESS: piece planes {NUM_TOKENS_INPUT} x 13 -> {NUM_TOKENS_INPUT} x {_gp_dim}, '
+              f'appended to every square before the embedding')
+      _emb_in = TOTAL_INPUT_FEATURES_PER_SQUARE + self.prior_state_dim
+      self.embedding_layer = nn.Linear(_emb_in, self.EMBEDDING_DIM)       # the control's layer, the control's draws
+      if _gp_dim > 0:
+        # widen by _gp_dim input columns drawn in a forked stream: the control's columns, bias and every later
+        # tensor of the net start exactly as without GlobalPreprocessDim
+        with torch.random.fork_rng(devices=[]):
+          _wide = nn.Linear(_emb_in + _gp_dim, self.EMBEDDING_DIM)
+        with torch.no_grad():
+          _wide.weight[:, :_emb_in].copy_(self.embedding_layer.weight)
+          _wide.bias.copy_(self.embedding_layer.bias)
+        self.embedding_layer = _wide
       self.embedding_norm = make_norm(config.NetDef_NormType, self.EMBEDDING_DIM, eps=1E-6)
+      # EmbeddingFFNMultiplier (config, 2026-12-24): activation between the embedding Linear and its norm, then one
+      # residual FFN with its own norm (no DeepNorm scaling of the skip), before the first trunk layer.
+      _ef_mult = int(getattr(config, 'NetDef_EmbeddingFFNMultiplier', 0) or 0)
+      if _ef_mult > 0:
+        assert config.NetDef_FFNActivationType != 'SwiGLU', 'EmbeddingFFNMultiplier: a plain two-Linear FFN, not SwiGLU'
+        self.embedFFNActivation = to_activation(config.NetDef_FFNActivationType)
+        with torch.random.fork_rng(devices=[]):    # as GlobalPreprocessDim: no draw from the net's own stream
+          self.embedFFN1 = nn.Linear(self.EMBEDDING_DIM, _ef_mult * self.EMBEDDING_DIM)
+          self.embedFFN2 = nn.Linear(_ef_mult * self.EMBEDDING_DIM, self.EMBEDDING_DIM)
+          self.embedFFNNorm = make_norm(config.NetDef_NormType, self.EMBEDDING_DIM, eps=1E-6)
+        print(f'[ceres_net] EMBEDDING FFN: {config.NetDef_FFNActivationType} after the embedding, then residual FFN '
+              f'{self.EMBEDDING_DIM} -> {_ef_mult * self.EMBEDDING_DIM} -> {self.EMBEDDING_DIM} + norm')
     self.square_features = None
     _sqf_plus = {k: bool(getattr(config, 'NetDef_SquareFeatures' + k, False))
                  for k in ('DropNeighbours', 'LinePairs', 'CheapestAttackers', 'AttackCounts', 'KingSafety', 'Ray2')}
@@ -1695,6 +1729,13 @@ class CeresNet(nn.Module):
                       smol_rel_bins = getattr(self, 'smol_rel_bins', None),
                       smolgen_activation_type = config.NetDef_SmolgenActivationType,
                       smolgen_delta_rank = config.NetDef_SmolgenDeltaRank,
+                      smolgen_opacity = (float(getattr(config, 'NetDef_SmolgenOpacityScale', 4.0))
+                                         if getattr(config, 'NetDef_SmolgenOpacity', False) and not smolgen_off else 0.0),
+                      attn_opacity = (float(getattr(config, 'NetDef_AttnOpacityScale', 4.0))
+                                      if getattr(config, 'NetDef_AttnOpacity', False) else 0.0),
+                      attn_opacity_query_gate = bool(getattr(config, 'NetDef_AttnOpacityQueryGate', False)),
+                      attn_opacity_one_blocker = bool(getattr(config, 'NetDef_AttnOpacityOneBlocker', False)),
+                      rpe_query_only = bool(getattr(config, 'NetDef_RPEQueryOnly', False)),
                       # An NBT inner layer asked to be pre-norm is KataGo's x + sub(norm(x)):
                       # no DeepNorm residual scaling inside the block.
                       alpha=(1.0 if pre_norm else self.alpha), layerNum=i, dropout_rate=self.DROPOUT_RATE,
@@ -2542,12 +2583,14 @@ class CeresNet(nn.Module):
                                       int(getattr(config, 'NetDef_MoveTokenFFNMult', 2) or 2), config.NetDef_NormType,
                                       int(config.NetDef_MoveStreamStart), self.NUM_DISTINCT_LAYERS, self.move_tokens.dm,
                                       bool(config.NetDef_MoveStreamRelations), bool(config.NetDef_MoveStreamWriteBack),
-                                      edge_dim=_ms_edge)
+                                      edge_dim=_ms_edge,
+                                      opacity=(float(getattr(config, 'NetDef_AttnOpacityScale', 4.0))
+                                               if getattr(config, 'NetDef_MoveStreamOpacity', False) else 0.0))
       print(f'[ceres_net] MOVE STREAM: candidate-move tokens (the decoder set, M={self.move_tokens.M}) born before layer '
             f'{self.move_stream.start}, one block after each of layers {self.move_stream.start}..{self.NUM_DISTINCT_LAYERS - 1} '
             f'at width {self.move_stream.ds} ({config.NetDef_MoveStreamHeads} heads); relation terms '
             f'{"ON" if self.move_stream.relations else "off"}; square write-back {"ON (zero-init)" if self.move_stream.write_back else "off"}; '
-            f'edge input {"ON (d_e=%d)" % _ms_edge if _ms_edge else "off"}; zero-init handover into the decoder tokens; '
+            f'edge input {"ON (d_e=%d)" % _ms_edge if _ms_edge else "off"}; opacity {"ON" if getattr(config, "NetDef_MoveStreamOpacity", False) else "off"}; zero-init handover into the decoder tokens; '
             f'{sum(p.numel() for p in self.move_stream.parameters()):,} params')
 
     # HEAD DEPTH MIX (head_depth_mix.py, 2026-12-04; NetDef HeadDepthMix 'static' / 'attn', HeadDepthMixLayers K): the
@@ -2614,9 +2657,11 @@ class CeresNet(nn.Module):
         Ke = att.kLN(Ke)
       _d = att.d_k * att.attention_multiplier
       rpe_q = (att.rpe_q @ att.rpeFactorShared).reshape(_d, att.num_heads, 64, 64)
-      rpe_k = (att.rpe_k @ att.rpeFactorShared).reshape(_d, att.num_heads, 64, 64)
-      _bias = torch.einsum('bhqd,dhqk->bhqk', Qe, rpe_q) + torch.einsum('bhkd,dhqk->bhqk', Ke, rpe_k)
-      biases.append(_bias / (att.d_k ** 0.5))
+      _bias = torch.einsum('bhqd,dhqk->bhqk', Qe, rpe_q)
+      if att.rpe_k is not None:                       # (None with RPEQueryOnly)
+        rpe_k = (att.rpe_k @ att.rpeFactorShared).reshape(_d, att.num_heads, 64, 64)
+        _bias = _bias + torch.einsum('bhkd,dhqk->bhqk', Ke, rpe_k)
+      biases.append(_bias / att.qk_div)     # the attention's own divisor sqrt(d_k * AttentionMultiplier) (was sqrt(d_k): sqrt(mult) too large for AttentionMultiplier > 1; identical at 1)
     return biases
 
   def _log(self, name, value, step):
@@ -2815,8 +2860,15 @@ class CeresNet(nn.Module):
         _fry_tok = tokens_from_record(squares, _fry_codes)
       flow = self.fry_input(_fry_tok)
     else:
+      if self.global_preprocess_dim > 0:
+        _gp = self.globalPreprocess(flow_squares[:, :, 0:13].reshape(-1, NUM_TOKENS_INPUT * 13))
+        flow_squares = torch.cat((flow_squares, _gp.reshape(-1, NUM_TOKENS_INPUT, self.global_preprocess_dim).to(flow_squares.dtype)), dim=-1)
       flow = self.embedding_layer(flow_squares)
+      if self.embedFFN1 is not None:
+        flow = self.embedFFNActivation(flow)
       flow = self.embedding_norm(flow)
+      if self.embedFFN1 is not None:
+        flow = self.embedFFNNorm(flow + self.embedFFN2(self.embedFFNActivation(self.embedFFN1(flow))))
     _tpl_pos = None
     if _tpl_piece:
       # TemplatesPieceQuery / TemplatesPieceKey (attn_templates.py): the position's piece maps [B, 64, T, 64], gathered

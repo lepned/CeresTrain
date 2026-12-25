@@ -1551,6 +1551,105 @@ class Configuration:
     # both > 0). Module is zero-initialized so model is bit-identical to
     # baseline at training step 0.
     self.NetDef_SmolgenDeltaRank = config_net_def.get('SmolgenDeltaRank', 0)
+    # Three input / attention-bias options read off the graph of dje's station_SP_256_10 net (2026-12-24), all off
+    # by default (absent = the net is exactly its earlier self):
+    #   SmolgenOpacity (bool; dje's name, his "small Smolgen + opacity"): sm1 gives num_heads extra numbers per square,
+    #     softplus-ed = how strongly the square blocks each head (>= 0). For every pair of squares (i, j) on a common
+    #     rank, file or diagonal the opacities of the squares strictly between them are summed and SmolgenOpacityScale
+    #     (4.0, the value in his trained net) times that sum is subtracted from the head's attention logit: a blocked
+    #     line is attended less. Only the board geometry is fixed; what blocks is learned per layer and head. Needs the
+    #     plain smolgen (his 256x10: SmolgenDimPerSquare 16, SmolgenDim 64, SmolgenToHeadDivisor 1, Swish).
+    #     (His "RPEOpacity" for wide nets -- query-term RPE + the same opacity, no smolgen: UseRPE + UseRPE_V false + RPEQueryOnly +
+    #     AttnOpacity, below.)
+    #   GlobalPreprocessDim (int, 0 = off): one Linear over the 13 piece planes of the whole board (64 * 13 numbers)
+    #     -> 64 * dim; every square gets its dim numbers appended to its input record before the embedding.
+    #   EmbeddingFFNMultiplier (int, 0 = off): activation (FFNActivationType) between the embedding Linear and its
+    #     norm, then one residual FFN (D -> mult * D -> D) with its own norm, before the first trunk layer.
+    _so = config_net_def.get('SmolgenOpacity', False)
+    if not isinstance(_so, bool):
+      raise ValueError(f'SmolgenOpacity must be true or false, got {_so!r}')
+    self.NetDef_SmolgenOpacity = _so
+    self.NetDef_SmolgenOpacityScale = float(config_net_def.get('SmolgenOpacityScale', 4.0))
+    if self.NetDef_SmolgenOpacityScale <= 0:
+      raise ValueError(f'SmolgenOpacityScale must be > 0, got {self.NetDef_SmolgenOpacityScale}')
+    for _k in ('GlobalPreprocessDim', 'EmbeddingFFNMultiplier'):
+      _v = config_net_def.get(_k, 0) or 0
+      if isinstance(_v, bool) or not isinstance(_v, int) or _v < 0:
+        raise ValueError(f'{_k} must be an integer >= 0, got {_v!r}')
+    self.NetDef_GlobalPreprocessDim = int(config_net_def.get('GlobalPreprocessDim', 0) or 0)
+    self.NetDef_EmbeddingFFNMultiplier = int(config_net_def.get('EmbeddingFFNMultiplier', 0) or 0)
+    if self.NetDef_GlobalPreprocessDim or self.NetDef_EmbeddingFFNMultiplier:
+      # both live in the plain Linear embedding: with another embedding they would be silently absent
+      if bool(config_net_def.get('FryInput', False)):
+        raise ValueError('GlobalPreprocessDim / EmbeddingFFNMultiplier do not combine with FryInput (no Linear embedding)')
+      if bool(config_net_def.get('BT6Hybrid', False)) and str(config_net_def.get('BT6Embedding', 'bt6')).lower() != 'linear':
+        raise ValueError("GlobalPreprocessDim / EmbeddingFFNMultiplier need BT6Embedding 'linear' on a BT6Hybrid net "
+                         "(the BT6-form embedding replaces the Linear embedding)")
+    if self.NetDef_EmbeddingFFNMultiplier and str(config_net_def.get('FFNActivationType', '')) == 'SwiGLU':
+      raise ValueError('EmbeddingFFNMultiplier: a plain two-Linear FFN, not with FFNActivationType SwiGLU')
+    for _k in ('OpacityRPE', 'OpacityRPEPerSquare', 'OpacityRPEDim'):
+      if _k in config_net_def:
+        raise ValueError(f'{_k} is not a config key: use SmolgenOpacity with SmolgenDimPerSquare / SmolgenDim')
+    if self.NetDef_SmolgenOpacity:
+      if not (self.NetDef_SmolgenDim > 0 and self.NetDef_SmolgenDimPerSquare > 0):
+        raise ValueError('SmolgenOpacity needs smolgen (SmolgenDim and SmolgenDimPerSquare > 0)')
+      for _k in ('SmolgenDeltaRank', 'SmolgenStaticBasisK', 'SmolgenStaticMode', 'NBTSharedSmolgen', 'BT6SharedSmolgen'):
+        if config_net_def.get(_k, 0):
+          raise ValueError(f'SmolgenOpacity does not combine with {_k}')
+    elif 'SmolgenOpacityScale' in config_net_def:
+      raise ValueError('SmolgenOpacityScale set but SmolgenOpacity is off (silent no-op refused)')
+    # Opacity as an attention bias of its own (opacity.py, 2026-12-25), all off by default:
+    #   AttnOpacity (bool): every trunk attention gets its own Linear [D -> heads] (softplus = opacity per square and
+    #     head) and subtracts AttnOpacityScale (4.0) * the summed opacity of the squares between two squares on a line
+    #     from the logit -- SmolgenOpacity's bias without the smolgen. Combines with the BT6 term layers (the bias
+    #     enters the logit before the door), with RPE, or stands alone.
+    #   AttnOpacityQueryGate (bool): the bias is multiplied by 2 sigmoid(.) per query square and head (1 at init).
+    #   AttnOpacityOneBlocker (bool): a second opacity per square and head gives P(exactly one blocker between) and a
+    #     per-head weight (zero at init) adds it to the logit: pins, discovered attacks, x-rays.
+    #   RPEQueryOnly (bool; needs UseRPE and UseRPE_V false): only the query term of the RPE (q_i . rpe_q[i, j]), no
+    #     key term and no value term. With AttnOpacity this is dje's "RPEOpacity".
+    #   MoveStreamOpacity (bool; needs MoveStream): per stream block, the opacity of the move's own path into the
+    #     token and "what blocks the line from the move's to-square" as a bias on the cross / write-back scores
+    #     (scale = AttnOpacityScale).
+    def _op_bool(key):
+      v = config_net_def.get(key, False)
+      if not isinstance(v, bool):
+        raise ValueError(f'{key} must be true or false, got {v!r}')
+      return v
+    self.NetDef_AttnOpacity = _op_bool('AttnOpacity')
+    self.NetDef_AttnOpacityQueryGate = _op_bool('AttnOpacityQueryGate')
+    self.NetDef_AttnOpacityOneBlocker = _op_bool('AttnOpacityOneBlocker')
+    self.NetDef_RPEQueryOnly = _op_bool('RPEQueryOnly')
+    self.NetDef_MoveStreamOpacity = _op_bool('MoveStreamOpacity')
+    self.NetDef_AttnOpacityScale = float(config_net_def.get('AttnOpacityScale', 4.0))
+    if self.NetDef_AttnOpacityScale <= 0:
+      raise ValueError(f'AttnOpacityScale must be > 0, got {self.NetDef_AttnOpacityScale}')
+    if not self.NetDef_AttnOpacity:
+      for _k in ('AttnOpacityQueryGate', 'AttnOpacityOneBlocker'):
+        if config_net_def.get(_k, False):
+          raise ValueError(f'{_k} set but AttnOpacity is off (silent no-op refused)')
+      if 'AttnOpacityScale' in config_net_def and not self.NetDef_MoveStreamOpacity:
+        raise ValueError('AttnOpacityScale set but AttnOpacity and MoveStreamOpacity are off (silent no-op refused)')
+    elif self.NetDef_SmolgenOpacity:
+      raise ValueError('AttnOpacity does not combine with SmolgenOpacity (one opacity bias per attention)')
+    if self.NetDef_RPEQueryOnly and not config_net_def.get('UseRPE', False):
+      raise ValueError('RPEQueryOnly needs UseRPE')
+    if self.NetDef_RPEQueryOnly and config_net_def.get('UseRPE_V', True) is not False:
+      # UseRPE_V defaults to true: the value-side RPE term would silently stay in a "query term only" net
+      raise ValueError('RPEQueryOnly needs UseRPE_V false (set it explicitly): query term only, no key and no value term')
+    if self.NetDef_AttnOpacity:
+      if bool(config_net_def.get('BT6Hybrid', False)) and not bool(config_net_def.get('BT6NativeLayers', False)):
+        raise ValueError('AttnOpacity on a BT6Hybrid net needs BT6NativeLayers (BT6Layer inner layers have no opacity bias)')
+      if int(config_net_def.get('NBTMoDCapacity', 0) or 0) > 0:
+        raise ValueError('AttnOpacity does not combine with NBTMoDCapacity (the bias needs all 64 squares)')
+      if str(config_net_def.get('AttentionNorm', 'softmax') or 'softmax').lower() == 'softpick':
+        raise ValueError('AttnOpacity does not combine with AttentionNorm softpick (most blocked pairs would start at weight 0)')
+    if self.NetDef_MoveStreamOpacity and not config_net_def.get('MoveStream', False):
+      raise ValueError('MoveStreamOpacity needs MoveStream')
+    if (self.NetDef_AttnOpacity or self.NetDef_MoveStreamOpacity) and (
+        int(config_net_def.get('PieceTokens', 0) or 0) > 0 or int(config_net_def.get('RegisterTokens', 0) or 0) > 0
+        or bool(config_net_def.get('FryInput', False))):
+      raise ValueError('AttnOpacity / MoveStreamOpacity: 64 square tokens only (no PieceTokens / RegisterTokens / FryInput)')
     self.NetDef_HeadWidthMultiplier = config_net_def.get('HeadWidthMultiplier', 4)
     # Width of the SHARED head front-end: HEAD_IN_SIZE = 64 * (HEAD_PREMAP_PER_SQUARE //
     # HeadSharedLinearDiv). 4 = the long-standing hardcoded value, so absent/4 reproduces
