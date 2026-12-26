@@ -40,7 +40,32 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 DOMAIN = "trt.plugins"
-HEADS, HD, TEMPLATES, CH, PAD = 24, 32, 8, 34, 40
+HD, TEMPLATES, CH, PAD = 32, 8, 34, 40
+# 2026-12-26: this file is the one edition. It is the g1 work copy (trt_bt6_plugin/export_g1, the copy the server's
+# export hook runs for every checkpoint) plus the opacity refusal; the 24-head / 16-layer edition that stood
+# here before is gone.
+# g1 (2026-11-29): nothing below is fixed to the 768x16 net any more. The head
+# count is read per layer from the parameters (Pq [H, 34, 32]; the plugin library g1 serves H = 8 / 16 / 24 / 32), the
+# term layers from the parameter names (transformer_layer.N.attention.bt6t.*), the edge sites from the graph, the model
+# / FFN widths from the GEMM weights and the decoder block count from the graph. On the 768x16 net every step writes the
+# same graph as before (md5-checked).
+PLUGIN_HEADS = (8, 16, 24, 32)
+
+
+def refuse_opacity(m, step: str) -> None:
+  """The trunk / stream plugins know no opacity bias (opacity.py): their rewrites would prune its subgraph and serve the
+  net without it. The decoder step does not touch the trunk or the stream: allowed. Called by the command line and by
+  the two trunk rewrites themselves (the server hook calls them directly)."""
+  op = sorted({k for n in m.graph.node for k in ("attn_opacity", ".opac'") if k in _scope(n)})
+  if op and step != "decoder":
+    raise NotImplementedError(f"bt6_trt_plugin_export: the net has an opacity bias ({', '.join(op)}): not in the plugins")
+
+
+def term_layers(P: dict) -> list:
+  """The term layers of the net, from the parameter names (numeric order)."""
+  ls = sorted({int(k.split(".")[1]) for k in P if k.startswith("transformer_layer.") and ".attention.bt6t.t_node" in k})
+  assert ls, "no BT6 term layers in the parameters"
+  return ls
 
 
 # ===================================================================================================== shared helpers
@@ -163,9 +188,10 @@ def fold_tables(P: dict, layer: int):
   scaled = t[:, None] * (C2 @ D.T)
   cbias = t[:, None, None] * np.einsum("ht,trc->hrc", C2, offsets)
   read = te[:, None] * We
-  assert t.shape[0] == HEADS and Pq.shape == (HEADS, CH, HD), (t.shape, Pq.shape)
-  qpad = np.zeros((HEADS, PAD, HD)); qpad[:, :CH] = query
-  kpad = np.zeros((HEADS, PAD, HD)); kpad[:, :CH] = key
+  H = t.shape[0]
+  assert H in PLUGIN_HEADS and Pq.shape == (H, CH, HD), (t.shape, Pq.shape)
+  qpad = np.zeros((H, PAD, HD)); qpad[:, :CH] = query
+  kpad = np.zeros((H, PAD, HD)); kpad[:, :CH] = key
   rdg = np.concatenate((read, Wm, Wg), axis=1)                               # [H, 48]
   tab16 = np.concatenate((qpad.ravel(), kpad.ravel(), rdg.ravel(), cbias.ravel())).astype(np.float16)
   qn, kn = f(f"{g}.qLN.scale"), f(f"{g}.kLN.scale")
@@ -183,6 +209,7 @@ def terms_attention(m, P: dict) -> str:
     edges  INT32 [B, 64, 64, 2] = Cast(MatMul(Transpose(Cast(E, f32)), W)), W[c] = 2^c (c < 17) | 2^(c - 17): exact
     norm   S [B, 64, 64] FP16 (the prologue's rsqrt(mean_d Z^2 + eps), as exported)
     state  Transpose(Reshape(e, [B, 16, 64, 64]), [0, 2, 3, 1]) per edge-state version (e0 and after every site)"""
+  refuse_opacity(m, "terms")
   g = m.graph
   nodes = list(g.node)
   producer, consumers = _graph_index(nodes)
@@ -233,7 +260,7 @@ def terms_attention(m, P: dict) -> str:
     return states[e]
 
   rewire = {}   # W_h MatMul node name -> plugin output
-  layers = list(range(16))
+  layers = term_layers(P)
   for L in layers:
     s = f"inner.transformer_layer.{L}"
     in_layer = lambda n, sub: f"'{s}.{sub}'" in _scope(n)
@@ -249,7 +276,8 @@ def terms_attention(m, P: dict) -> str:
     out = f"bt6p_attn_{L}"
     new_nodes.append(helper.make_node(
       "BT6TermsAttention", [qkv, coef, "bt6p_edges", S, state_of(e), f"bt6p_tab16_{L}", f"bt6p_tab32_{L}", "bt6p_tpl"],
-      [out], name=f"bt6p_attention_{L}", domain=DOMAIN, heads=HEADS, head_dim=HD, templates=TEMPLATES,
+      [out], name=f"bt6p_attention_{L}", domain=DOMAIN, heads=int(P[f"transformer_layer.{L}.attention.bt6t.t_node"].shape[0]), head_dim=HD,
+      templates=TEMPLATES,
       plugin_version="1", plugin_namespace=""))
     rewire[wh.name] = out
   for n in nodes:
@@ -275,11 +303,13 @@ def prologue_sites(m, P: dict) -> str:
     sites     every edge site (readback, rms, edge FFN with the reverse edge, rms) becomes one BT6EdgeSite node on the
               channels-last state and the plugin's raw logits; tab FP32 [3520] from the site's (FP16) initializers.
   All attention nodes become version 2 (export_h 0 / 1)."""
+  refuse_opacity(m, "sites")
   g = m.graph
   nodes = list(g.node)
   producer, consumers = _graph_index(nodes)
   attn = sorted([n for n in nodes if n.op_type == "BT6TermsAttention"], key=lambda n: int(n.name.rsplit("_", 1)[1]))
-  assert len(attn) == 16, len(attn)
+  assert [int(n.name.rsplit("_", 1)[1]) for n in attn] == term_layers(P), ([n.name for n in attn], term_layers(P))
+  heads_of = {int(n.name.rsplit("_", 1)[1]): [a.i for a in n.attribute if a.name == "heads"][0] for n in attn}
   new_nodes, new_inits = [], []
 
   def replace_uses(old, new):
@@ -338,7 +368,8 @@ def prologue_sites(m, P: dict) -> str:
 
   # ---- raw logits from the plugin (site layers)
   exported = []
-  for L, n in enumerate(attn):
+  for n in attn:
+    L = int(n.name.rsplit("_", 1)[1])
     export = 0
     s = f"'inner.transformer_layer.{L}'"
     adds = [x for x in nodes if x.op_type == "Add" and s in _scope(x)
@@ -379,12 +410,13 @@ def prologue_sites(m, P: dict) -> str:
     assert tr.op_type == "Transpose", (sc, tr.op_type)
     hraw = tr.input[0]
     assert hraw.startswith("bt6p_hraw_"), (sc, hraw)
+    H = heads_of[int(hraw.rsplit("_", 1)[1])]
     bias = [x for x in sn if x.op_type == "Add" and x.input[0] == f1.output[0]]
     assert len(bias) == 1 and bias[0].input[1] in inits, sc
     R, F1, F2, b1 = W(rb.input[1]), W(f1.input[1]), W(f2.input[1]), W(bias[0].input[1])
-    assert R.shape == (24, 16) and F1.shape == (32, 64) and F2.shape == (64, 16) and b1.shape == (64,), sc
+    assert R.shape == (H, 16) and F1.shape == (32, 64) and F2.shape == (64, 16) and b1.shape == (64,), (sc, R.shape)
     tab = np.concatenate((R.T.ravel(), F1[:16].T.ravel(), F1[16:].T.ravel(), b1, F2.T.ravel())).astype(np.float32)
-    assert tab.size == 3520
+    assert tab.size == 16 * H + 3136
     out = e_last[k]
     new_inits.append(numpy_helper.from_array(tab, f"bt6s_tab_{k}"))
     new_nodes.append(helper.make_node("BT6EdgeSite", [e_in, hraw, f"bt6s_tab_{k}"], [f"bt6s_state_{k}"],
@@ -497,7 +529,7 @@ def merge_gemms(m, coef: bool, ffn: bool) -> str:
         continue
       sh = (k0[1].shape if k0[0] == "init" else k0[1][0].shape)
       sh1 = (k1[1].shape if k1[0] == "init" else k1[1][0].shape)
-      if not (sh == sh1 == (768, 1536)):
+      if not (sh == sh1 and ".mlp" in _scope(mms[0]) and ".mlp" in _scope(mms[1]) and sh[1] > sh[0]):
         continue
       tag = mms[0].name
       out = f"{tag}__ffn2"
@@ -514,7 +546,7 @@ def merge_gemms(m, coef: bool, ffn: bool) -> str:
         node.attribute.extend(k0[1][3].attribute)
         new_nodes.append(node)
         new_nodes.append(helper.make_node("MatMul", [x, wdq], [out], name=f"{tag}__FFN2"))
-      split = add_init(np.array([1536, 1536], np.int64), f"{tag}__ffn2_split")
+      split = add_init(np.array([sh[1], sh[1]], np.int64), f"{tag}__ffn2_split")
       new_nodes.append(helper.make_node("Split", [out, split], [mms[0].output[0], mms[1].output[0]], axis=-1,
                                         name=f"{tag}__FFN2_split"))
       dead.update({mms[0].name, mms[1].name})
@@ -621,8 +653,12 @@ def glu_quant(m, control: str = "") -> str:
   inits = {t.name: t for t in g.initializer}
   arr = lambda name: numpy_helper.to_array(inits[name])
   prod, _ = _graph_index(g.node)
-  downs = [n for n in g.node if n.op_type == "MatMul" and n.input[1] in inits and list(inits[n.input[1]].dims) == [1536, 768]]
-  assert len(downs) == 16, len(downs)
+  downs = [n for n in g.node if n.op_type == "MatMul" and n.input[1] in inits and ".mlp.linear2" in _scope(n)]
+  assert downs, "no FFN down GEMMs"
+  F, D = (int(d) for d in inits[downs[0].input[1]].dims)
+  assert all(list(inits[n.input[1]].dims) == [F, D] for n in downs), "FFN down shapes differ"
+  if F != 1536:
+    raise NotImplementedError(f"BT6GluQuant is built for an FFN width of 1536 (this net: {F})")
   new_inits, new_nodes, dead = [], [], set()
 
   def add_init(array, name):
@@ -652,7 +688,7 @@ def glu_quant(m, control: str = "") -> str:
     q = np.clip(np.round(W / w_scale.astype(np.float32)), -127, 127).astype(np.int8)
     inv127 = add_init(np.array(1.0 / 127.0, np.float16), f"{L}_inv127")
     zp = add_init(np.array(0, np.int8), f"{L}_zp")
-    b_in = bias if control != "nobias" else add_init(np.zeros(1536, np.float16), f"{L}_zero_bias")
+    b_in = bias if control != "nobias" else add_init(np.zeros(F, np.float16), f"{L}_zero_bias")
     r = f"{L}_rmax"
     node = helper.make_node("BT6GluQuant", [qg.output[0], qu.output[0], b_in], [f"{L}_codes", r], name=f"{L}_GluQuant",
                             domain=DOMAIN)
@@ -663,7 +699,7 @@ def glu_quant(m, control: str = "") -> str:
     dead.add(mid.name)                                                    # the SiLU * up chain dies (pruned)
     new_nodes.append(helper.make_node("DequantizeLinear", [f"{L}_codes", inv127, zp], [f"{L}_dq"], name=f"{L}_DQ8"))
     new_nodes.append(helper.make_node("DequantizeLinear", [add_init(q, f"{L}_wq"), add_init(w_scale, f"{L}_ws"),
-                                                           add_init(np.zeros(768, np.int8), f"{L}_wz")],
+                                                           add_init(np.zeros(D, np.int8), f"{L}_wz")],
                                       [f"{L}_w"], name=f"{L}_WDQ8", axis=1))
     y = mm.output[0]
     mm.input[0], mm.input[1] = f"{L}_dq", f"{L}_w"
@@ -752,22 +788,19 @@ def decoder(m, control: str = "") -> str:
     return n
 
   # ---- the shared square K|V GEMM: Split into 8 x 512 (xkv 0..3 | pm_kv 0..3)
-  # (2026-12-25: any number of decoder blocks nb -- the Split has 2 nb outputs, xkv 0..nb-1 | pm_kv 0..nb-1; was fixed
-  # to the 4 blocks of the 768x16 net)
-  kvsplit = [n for n in g.node if n.op_type == "Split" and len(n.output) in (4, 6, 8) and is_init(n.input[1])
-             and arr(n.input[1]).tolist() == [512] * len(n.output)]
-  assert len(kvsplit) == 1, len(kvsplit)
+  kvsplit = [n for n in g.node if n.op_type == "Split" and len(n.output) % 2 == 0 and len(n.input) > 1
+             and n.input[1] in inits and arr(n.input[1]).tolist() == [512] * len(n.output)
+             and not n.name.endswith("__FFN2_split")]                # (merge_gemms' FFN splits: [F, F])
+  assert len(kvsplit) == 1, [n.name for n in kvsplit]
   kvsplit = kvsplit[0]
-  nb = len(kvsplit.output) // 2
-  assert arr(kvsplit.input[1]).tolist() == [512] * (2 * nb)
+  nblk = len(kvsplit.output) // 2                                   # xkv 0..nblk-1 | pm_kv 0..nblk-1
   kv = kvsplit.input[0]
   kv_part = {o: j for j, o in enumerate(kvsplit.output)}
 
   # ---- body softmaxes (the ones feeding a MatMul), in topological order: per block self, cross, pm
-  sms = [n for n in g.node if n.op_type == "Softmax" and any(c.op_type == "MatMul" for c in cons[n.output[0]])]
-  if any("move_tokens" in _scope(n) for n in sms):     # a trunk / stream not yet rewritten: the decoder's own only
-    sms = [n for n in sms if "move_tokens" in _scope(n)]
-  assert len(sms) == 3 * nb, (len(sms), nb)
+  sms = [n for n in g.node if n.op_type == "Softmax" and any(c.op_type == "MatMul" for c in cons[n.output[0]])
+         and ".move_tokens.blocks." in _scope(n)]                   # (not a reply stream's attentions)
+  assert len(sms) == 3 * nblk, (len(sms), nblk)
   scale = float(np.float32(32 ** -0.5))
   att = []
   for si, sm in enumerate(sms):
@@ -814,7 +847,7 @@ def decoder(m, control: str = "") -> str:
       sp2 = prod[ks]
       assert sp2.op_type == "Split" and len(sp2.output) == 2 and sp2.output[0] == ks, sm.name
       j = kv_part[sp2.input[0]]
-      assert j == (blk if kind == 1 else nb + blk), (sm.name, j)
+      assert j == (blk if kind == 1 else nblk + blk), (sm.name, j)
       rec["k_off"], rec["v_off"] = 512 * j, 512 * j + 256
       if kind == 2:
         # GatherND tables (dk in the score cone, dv in the output cone), dk / dv row 0 == the from-square constants
@@ -918,7 +951,11 @@ def decoder(m, control: str = "") -> str:
   assert sq.op_type == "Sqrt" and ad.op_type == "Add"
   eps = float(arr([x for x in ad.input if is_init(x)][0]))
   # policy output: Add(Gather(Reshape(Scatter), slot), mt_pol_bias)
-  pol = prod["policy"]
+  # the decoder's policy Add (+ mt_pol_bias): the graph output `policy` itself, or (reply stream) one input of it
+  pols = [n for n in g.node if n.op_type == "Add" and any(x.endswith("move_tokens.mt_pol_bias") and is_init(x) for x in n.input)]
+  assert len(pols) == 1, [n.name for n in pols]
+  pol = pols[0]
+  pol_out = pol.output[0]
   assert pol.op_type == "Add"
   gat = prod[[x for x in pol.input if not is_init(x)][0]]
   pbias = arr([x for x in pol.input if is_init(x)][0]).astype(np.float32)
@@ -948,10 +985,10 @@ def decoder(m, control: str = "") -> str:
   assert tab.shape == (256 + 4 * 256 + 1858,)
   new_nodes.append(helper.make_node("Cast", [sel], ["r4_sel_i32"], to=TensorProto.INT32, name="r4_cast_sel"))
   pooled = cat.output[0]
-  pol.output[0] = "policy_r4dead"
+  pol.output[0] = pol_out + "_r4dead"
   cat.output[0] = pooled + "_r4dead"
   plugin("BT6DecHead", [x16, kbias, "r4_sel_i32", add_init(tab, "r4_head_tab"), add_init(slot, "r4_head_slot")],
-         ["policy", pooled], "r4_dec_head", eps=float(np.float32(eps)))
+         [pol_out, pooled], "r4_dec_head", eps=float(np.float32(eps)))
 
   _finish(g, list(g.node) + new_nodes, new_inits)
   _plugin_opset(m)
@@ -981,11 +1018,7 @@ def main(argv=None) -> int:
   if a.step == "params":
     print(dump_params(a.net, a.out)); return 0
   m = onnx.load(a.onnx_in)
-  # 2026-12-25: the trunk / stream plugins know no opacity bias (opacity.py); their rewrites would prune its subgraph
-  # and serve the net without it. The decoder step does not touch the trunk or the stream: allowed.
-  _op = sorted({k for n in m.graph.node for k in ("attn_opacity", ".opac'") if k in _scope(n)})
-  if _op and a.step != "decoder":
-    raise NotImplementedError(f"bt6_trt_plugin_export: the net has an opacity bias ({', '.join(_op)}): not in the plugins")
+  refuse_opacity(m, a.step)
   if a.step in ("terms", "sites"):
     P = dict(np.load(a.params))
     msg = (terms_attention if a.step == "terms" else prologue_sites)(m, P)
