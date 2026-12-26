@@ -41,15 +41,22 @@ from onnx import TensorProto, helper, numpy_helper
 
 DOMAIN = "trt.plugins"
 HD, TEMPLATES, CH, PAD = 32, 8, 34, 40
-# 2026-12-26: this file is the one edition. It is the g1 work copy (trt_bt6_plugin/export_g1, the copy the server's
-# export hook runs for every checkpoint) plus the opacity refusal; the 24-head / 16-layer edition that stood
-# here before is gone.
+# 2026-12-26: this file is the one edition: the g1 work copy (the server's export hook) plus the grouped-query
+# support of the gq work copy (the INT8 chain) plus the opacity refusal.
 # g1 (2026-11-29): nothing below is fixed to the 768x16 net any more. The head
 # count is read per layer from the parameters (Pq [H, 34, 32]; the plugin library g1 serves H = 8 / 16 / 24 / 32), the
 # term layers from the parameter names (transformer_layer.N.attention.bt6t.*), the edge sites from the graph, the model
 # / FFN widths from the GEMM weights and the decoder block count from the graph. On the 768x16 net every step writes the
 # same graph as before (md5-checked).
 PLUGIN_HEADS = (8, 16, 24, 32)
+# gq (2026-11-30): grouped-query attention with its own q / k width (config AttnKVHeads /
+# AttnQKDims). Such a layer has separate q_proj / k_proj / v_proj GEMMs instead of the fused qkv: H query heads read
+# G = AttnKVHeads key / value heads (query head h -> key / value head h // (H / G)), q and k are qk wide per head (the
+# width of Pq / Pk and of the QK-norm gains, per layer), v and the head output vd wide. terms_attention writes ONE GEMM
+# x @ [Wq | Wk | Wv] -> [B, 64, H qk + G qk + G vd] and a BT6TermsAttention node with the two extra attributes kv_heads
+# and qk_dim (head_dim = vd); the tables keep the 32-dim layout (Pq / Pk / gains zero-padded past qk). The plugin
+# library gq serves the shapes below. A layer with the fused qkv is written exactly as before.
+PLUGIN_GQ = {(48, 24, 8, 16), (48, 24, 16, 16), (48, 24, 24, 16)}     # (heads, kv_heads, qk_dim, value width)
 
 
 def refuse_opacity(m, step: str) -> None:
@@ -181,7 +188,8 @@ def fold_tables(P: dict, layer: int):
   D, T = f("bt6h.prologue.D"), f("bt6h.prologue.T")
   relidx = np.asarray(P["bt6h.prologue.relidx"]).astype(np.int64)
   offsets = T.T[:, relidx]                                                   # [P, 64, 64]
-  qk_scale = t / math.sqrt(HD)
+  QK = Pq.shape[2]                    # the per-head q / k width (HD, or the layer's own width with grouped-query attention)
+  qk_scale = t / math.sqrt(QK)
   attack = t[:, None] * C1
   query = t[:, None, None] * Pq
   key = t[:, None, None] * Pk
@@ -189,12 +197,15 @@ def fold_tables(P: dict, layer: int):
   cbias = t[:, None, None] * np.einsum("ht,trc->hrc", C2, offsets)
   read = te[:, None] * We
   H = t.shape[0]
-  assert H in PLUGIN_HEADS and Pq.shape == (H, CH, HD), (t.shape, Pq.shape)
-  qpad = np.zeros((H, PAD, HD)); qpad[:, :CH] = query
-  kpad = np.zeros((H, PAD, HD)); kpad[:, :CH] = key
+  assert Pq.shape == Pk.shape == (H, CH, QK) and QK <= HD, (t.shape, Pq.shape, Pk.shape)
+  assert (H in PLUGIN_HEADS and QK == HD) or any(H == s[0] and QK == s[2] for s in PLUGIN_GQ), (t.shape, Pq.shape)
+  qpad = np.zeros((H, PAD, HD)); qpad[:, :CH, :QK] = query                   # dims past QK stay zero (gq)
+  kpad = np.zeros((H, PAD, HD)); kpad[:, :CH, :QK] = key
   rdg = np.concatenate((read, Wm, Wg), axis=1)                               # [H, 48]
   tab16 = np.concatenate((qpad.ravel(), kpad.ravel(), rdg.ravel(), cbias.ravel())).astype(np.float16)
-  qn, kn = f(f"{g}.qLN.scale"), f(f"{g}.kLN.scale")
+  qn, kn = np.zeros(HD), np.zeros(HD)
+  assert f(f"{g}.qLN.scale").shape == f(f"{g}.kLN.scale").shape == (QK,), (layer, f(f"{g}.qLN.scale").shape)
+  qn[:QK], kn[:QK] = f(f"{g}.qLN.scale"), f(f"{g}.kLN.scale")
   tab32 = np.concatenate((qk_scale, attack.ravel(), scaled.ravel(), bg, qn, kn)).astype(np.float32)
   return tab16, tab32
 
@@ -205,6 +216,8 @@ def terms_attention(m, P: dict) -> str:
   (attention.W_h) becomes one BT6TermsAttention v1 node: head split, QK-norm, relation terms (Pq / Pk / C1 against E),
   the stacked edge / pair / door / gate reads, logit assembly, door, softmax, post-softmax gate, A @ V, head merge.
   Nodes still needed elsewhere (the q.k and template bias the edge sites read) stay; the rest is pruned.
+  A grouped-query layer (separate attention.q_proj / k_proj / v_proj GEMMs on the same input, no fused qkv) gets one
+  new GEMM x @ [Wq | Wk | Wv] as the node's input 0 and the attributes kv_heads / qk_dim (head_dim = the value width).
   Shared inputs, built once with TensorRT ops:
     edges  INT32 [B, 64, 64, 2] = Cast(MatMul(Transpose(Cast(E, f32)), W)), W[c] = 2^c (c < 17) | 2^(c - 17): exact
     norm   S [B, 64, 64] FP16 (the prologue's rsqrt(mean_d Z^2 + eps), as exported)
@@ -259,14 +272,60 @@ def terms_attention(m, P: dict) -> str:
       states[e] = f"bt6p_state_{k}"
     return states[e]
 
+  inits = {t.name: t for t in g.initializer}
+
+  def gemm_weight(mm):
+    """[K, N] weight of a MatMul: an initializer, or the exported Transpose of a [N, K] initializer."""
+    w = mm.input[1]
+    if w in inits:
+      return numpy_helper.to_array(inits[w])
+    tr = producer.get(w)
+    assert tr is not None and tr.op_type == "Transpose" and tr.input[0] in inits, (mm.name, w)
+    a = numpy_helper.to_array(inits[tr.input[0]])
+    assert a.ndim == 2, (mm.name, a.shape)
+    return a.T.copy()
+
   rewire = {}   # W_h MatMul node name -> plugin output
   layers = term_layers(P)
+  n_gq = 0
   for L in layers:
     s = f"inner.transformer_layer.{L}"
     in_layer = lambda n, sub: f"'{s}.{sub}'" in _scope(n)
-    qkv = find(lambda n: n.op_type == "MatMul" and in_layer(n, "attention.qkv")).output[0]
     coef = find(lambda n: n.op_type == "Add" and in_layer(n, "tmix.mix")).output[0]
     wh = find(lambda n: n.op_type == "MatMul" and in_layer(n, "attention.W_h"))
+    H = int(P[f"transformer_layer.{L}.attention.bt6t.t_node"].shape[0])
+    fused = [n for n in nodes if n.op_type == "MatMul" and in_layer(n, "attention.qkv")]
+    gq_attrs = {}
+    if fused:
+      assert len(fused) == 1, (L, [n.name for n in fused])
+      qkv = fused[0].output[0]
+      head_dim = HD
+    else:
+      # grouped-query layer: q_proj [K, H qk], k_proj [K, G qk], v_proj [K, G vd] on the same activation, no bias
+      proj = []
+      for nm in ("q_proj", "k_proj", "v_proj"):
+        mm = find(lambda n: n.op_type == "MatMul" and in_layer(n, f"attention.{nm}"))
+        if any(c.op_type == "Add" and in_layer(c, f"attention.{nm}") for c in consumers[mm.output[0]]):
+          raise NotImplementedError(f"layer {L}: attention.{nm} has a bias (AttnQKVBias): not in the TensorRT plugin; "
+                                    "serve the plain ONNX")
+        proj.append(mm)
+      assert proj[0].input[0] == proj[1].input[0] == proj[2].input[0], (L, [mm.input[0] for mm in proj])
+      Wq, Wk, Wv = (gemm_weight(mm) for mm in proj)
+      QK = int(P[f"transformer_layer.{L}.attention.bt6t.Pq"].shape[2])
+      assert Wq.shape[1] == H * QK and Wk.shape[1] % QK == 0, (L, Wq.shape, Wk.shape, H, QK)
+      G = Wk.shape[1] // QK
+      assert G >= 1 and H % G == 0 and Wv.shape[1] % G == 0, (L, H, G, Wv.shape)
+      head_dim = Wv.shape[1] // G                                            # the value width = the head output width
+      assert gemm_weight(wh).shape[0] == H * head_dim, (L, gemm_weight(wh).shape, H, head_dim)
+      if (H, G, QK, head_dim) not in PLUGIN_GQ:
+        raise NotImplementedError(f"layer {L}: grouped-query shape (heads {H}, kv_heads {G}, qk {QK}, value {head_dim}) "
+                                  f"is not built in the TensorRT plugin (built: {sorted(PLUGIN_GQ)})")
+      assert Wq.dtype == Wk.dtype == Wv.dtype, (L, Wq.dtype, Wk.dtype, Wv.dtype)
+      new_inits.append(numpy_helper.from_array(np.ascontiguousarray(np.concatenate((Wq, Wk, Wv), axis=1)), f"bt6p_wqkv_{L}"))
+      qkv = f"bt6p_qkv_{L}"
+      new_nodes.append(helper.make_node("MatMul", [proj[0].input[0], f"bt6p_wqkv_{L}"], [qkv], name=f"bt6p_qkv_mm_{L}"))
+      gq_attrs = dict(kv_heads=int(G), qk_dim=int(QK))
+      n_gq += 1
     gate_mm = [n for n in nodes if n.op_type == "MatMul" and f"'{s}.attention'" in _scope(n) and "baddbmm" in _scope(n)]
     assert len(gate_mm) == 1, (L, [n.name for n in gate_mm])
     e = gate_mm[0].input[1]
@@ -276,16 +335,17 @@ def terms_attention(m, P: dict) -> str:
     out = f"bt6p_attn_{L}"
     new_nodes.append(helper.make_node(
       "BT6TermsAttention", [qkv, coef, "bt6p_edges", S, state_of(e), f"bt6p_tab16_{L}", f"bt6p_tab32_{L}", "bt6p_tpl"],
-      [out], name=f"bt6p_attention_{L}", domain=DOMAIN, heads=int(P[f"transformer_layer.{L}.attention.bt6t.t_node"].shape[0]), head_dim=HD,
+      [out], name=f"bt6p_attention_{L}", domain=DOMAIN, heads=H, head_dim=head_dim,
       templates=TEMPLATES,
-      plugin_version="1", plugin_namespace=""))
+      plugin_version="1", plugin_namespace="", **gq_attrs))
     rewire[wh.name] = out
   for n in nodes:
     if n.name in rewire:
       n.input[0] = rewire[n.name]
   removed = _finish(g, nodes + new_nodes, new_inits)
   _plugin_opset(m)
-  return f"{len(layers)} BT6TermsAttention layers, {len(states)} state versions, {removed} nodes pruned, {len(g.node)} nodes"
+  return (f"{len(layers)} BT6TermsAttention layers" + (f" ({n_gq} grouped-query)" if n_gq else "")
+          + f", {len(states)} state versions, {removed} nodes pruned, {len(g.node)} nodes")
 
 
 # ===================================================================================================== round 2
