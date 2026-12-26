@@ -57,7 +57,7 @@ def _maybe_wrap_lora(layer, layer_num=None):
 # smolgenPrepLayer in ceres_net.py) when CERES_LORA_SMOLGEN_RANK_DIV>0.
 # Not subject to LAYER_MIN/MAX gating — smolgen is a network-wide attention
 # bias mechanism, restricting it per-layer doesn't have a clean meaning.
-from opacity import OpacityBias, between as opacity_between_matrix, opacity_of   # the fixed "squares between" geometry
+from opacity import OpacityBias, between as opacity_between_matrix, opacity_of, prewarm as opacity_prewarm   # the fixed "squares between" geometry
 
 
 def _maybe_wrap_smolgen_lora(layer):
@@ -711,6 +711,12 @@ class DotProductAttention(torch.nn.Module):
   # VALUE RESIDUAL (2026-11-08, NetDef NBTValueResidual; Zhou et al. 2024, arXiv 2410.17897): V_l = lambda_l * V_l +
   # (1 - lambda_l) * V_first, V_first = the V of the trunk's first inner layer (passed down by ceres_net / nbt_layer).
   # lambda init 1 => exact identity at step 0. Elementwise on V: the score path and the AV MatMul stay unchanged.
+  def _apply(self, fn, *args, **kwargs):
+    r = super()._apply(fn, *args, **kwargs)
+    if getattr(self, 'smolgen_opacity', 0.0):     # SmolgenOpacity: its geometry matrix must exist before a compiled forward
+      opacity_prewarm(next(self.parameters()).device, (-self.smolgen_opacity,))
+    return r
+
   def opacity_bias_of(self, x, carry=None):
     """The AttnOpacity bias this attention adds for layer input x (None without the option): its own, also stored in
     `carry` for the layers that reuse it (AttnOpacityEvery), or the latest one stored there."""

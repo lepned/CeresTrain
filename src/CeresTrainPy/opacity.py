@@ -58,6 +58,27 @@ def between(device, dtype, factor: float = 1.0) -> torch.Tensor:
   return _BETWEEN[key]
 
 
+def prewarm(device, factors=(1.0,)) -> None:
+  """Create the cached matrices for `device` now (float32 and the autocast dtypes). They must exist BEFORE a compiled
+  forward runs: a tensor created inside a compiled graph and kept in the cache is that graph's output, and with CUDA
+  graphs (compile mode reduce-overhead) the next run overwrites it."""
+  for f in factors:
+    for dt in (torch.float32, torch.bfloat16, torch.float16):
+      between(device, dt, f)
+
+
+class _Prewarmed(nn.Module):
+  """Base of the opacity modules: the cache is filled at construction and whenever the module is moved (.to / .cuda)."""
+  _between_factors = (1.0,)
+
+  def _apply(self, fn, *args, **kwargs):
+    r = super()._apply(fn, *args, **kwargs)
+    p = next(self.parameters(), None)
+    if p is not None:
+      prewarm(p.device, self._between_factors)
+    return r
+
+
 def opacity_of(z: torch.Tensor) -> torch.Tensor:
   """Raw projection -> opacity in [0, OPACITY_MAX]."""
   return F.softplus(z).clamp(max=OPACITY_MAX)
@@ -77,7 +98,7 @@ def squares_between_matrix() -> torch.Tensor:
   return m
 
 
-class OpacityBias(nn.Module):
+class OpacityBias(_Prewarmed):
   """x [B, 64, d_in] -> the per-head attention bias [B, heads, 64 (query), 64 (key)]."""
 
   def __init__(self, d_in: int, heads: int, scale: float = 4.0, query_gate: bool = False, one_blocker: bool = False,
@@ -98,6 +119,8 @@ class OpacityBias(nn.Module):
         self.proj.bias[self.heads:2 * self.heads].zero_()
     self.one_w = nn.Parameter(torch.zeros(self.heads)) if self.one_blocker else None
     self.gain = nn.Parameter(torch.zeros(self.heads)) if zero_start else None      # OpacityZeroStart: per-channel strength
+    self._between_factors = (1.0, -self.scale)
+    prewarm(self.proj.weight.device, self._between_factors)
 
   def opacity(self, x: torch.Tensor):
     """-> (o [B, channels, 64], z [B, 64, n] the raw projection)."""
@@ -131,7 +154,7 @@ class OpacityBias(nn.Module):
     return bias
 
 
-class MoveOpacity(nn.Module):
+class MoveOpacity(_Prewarmed):
   """Opacity for one move-stream block (MoveStreamOpacity). A move token has a from- and a to-square; with the
   opacities o of the square states the block reads (own projection per block):
 
@@ -160,6 +183,7 @@ class MoveOpacity(nn.Module):
     nn.init.zeros_(self.path_in.weight)
     # OpacityZeroStart: per-head strength of the sight bias, 0 at the start (path_in is zero-init anyway)
     self.gain = nn.Parameter(torch.zeros(self.heads)) if zero_start else None
+    prewarm(self.proj.weight.device, self._between_factors)
 
   def forward(self, fn: torch.Tensor, fr: torch.Tensor, to: torch.Tensor):
     """fn [B, 64, s_dim] normed square states, fr / to [B, M] int64 -> (token add [B, M, d_s],

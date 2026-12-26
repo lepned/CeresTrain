@@ -650,6 +650,32 @@ def Train():
       raise ValueError('MoveStreamNormScaleMax set but the net has no move stream')
     print(f'[train] MoveStreamNormScaleMax {_ms_scale_max:g}: norm gains of {len(_ms_scale_mods)} move-stream blocks capped '
           f'after every optimizer step', flush=True)
+  # PyTorchCompileMode 'reduce-overhead' (CUDA graphs, 2026-12-26): a tensor a compiled run returns lives in the graph's
+  # memory pool and is overwritten by the next run. The QK-clip monitor keeps a running maximum on the modules
+  # (_last_max_logit; the move stream's _mx0.._mx2) that the NEXT forward reads -- so after every forward these are
+  # replaced by copies the trainer owns. Values and semantics unchanged; off in every other compile mode.
+  _CUDA_GRAPHS = (config.Opt_PyTorchCompileMode == 'reduce-overhead') and torch.cuda.is_available()
+  _CG_STASH = ('_last_max_logit', '_mx0', '_mx1', '_mx2')
+  def _cg_own_monitor_stashes():
+    for _m in _qk_clip_mods:
+      for _a in _CG_STASH:
+        _v = _m.__dict__.get(_a, None)
+        if torch.is_tensor(_v):
+          _m.__dict__[_a] = _v.clone()
+  def _cg_prime_monitor_stashes():
+    # The running maximum must be a tensor in EVERY forward: "None on the first micro-batch after an optimizer step,
+    # a tensor on the others" compiles two variants of the forward, and alternating between two CUDA-graph roots
+    # fails ("overwritten by a subsequent run"). -1e30 is the identity of the maximum; a module that never ran keeps
+    # it and apply_qk_clip then clips nothing (gamma clamps to 1).
+    for _m in _qk_clip_mods:
+      _dev = next(_m.parameters()).device
+      if hasattr(_m, '_mx0'):                            # MoveStreamBlock: three attentions, heads each
+        _names, _n = ('_mx0', '_mx1', '_mx2'), _m.h
+      else:
+        _names, _n = ('_last_max_logit',), (_m.num_heads if hasattr(_m, 'num_heads') else _m.cfg.heads)
+      for _a in _names:
+        if _m.__dict__.get(_a, None) is None:
+          _m.__dict__[_a] = torch.full((_n,), -1e30, device=_dev)
   _qk_clip_mods = []
   _qk_clip_last_report = [-10**18]  # mutable so the train loop can throttle QKCLIP prints
   _qk_clip_sync = None              # cross-rank stash reduction (DDP only); None = single-GPU
@@ -2988,7 +3014,16 @@ def Train():
             _hard_replay_buf[_bi] = _hard_replay_buf[-1]
             _hard_replay_buf.pop()
 
+        if _CUDA_GRAPHS:
+          _cg_prime_monitor_stashes()
+          # A new CUDA-graph step only at the START of an accumulation window: the gradients accumulated by the
+          # window's earlier micro-batches are outputs of their backward graphs and must stay valid until the
+          # optimizer step (marking every forward overwrites them: "overwritten by a subsequent run" in backward).
+          if batch_accumulation_counter % num_batches_gradient_accumulate == 0:
+            torch.compiler.cudagraph_mark_step_begin()
         policy_out, value_out, moves_left_out, unc_out, value2_out, q_deviation_lower, q_deviation_upper, uncertainty_policy_out, _, _, _ = model(batch['squares'], None)
+        if _CUDA_GRAPHS:
+          _cg_own_monitor_stashes()
 
         # Per-stream loss routing: for secondary-corpus batches, temporarily swap the
         # loss weights on `core` (compute_loss reads self.*_loss_weight at call time;
