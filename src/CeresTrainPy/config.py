@@ -913,6 +913,32 @@ class Configuration:
       raise ValueError('LossMoveTokenSoftPolicyMultiplier > 0 but UseMoveTokens is off (silent no-op refused)')
     if 'MoveTokenSoftPolicyTemp' in config_opt and self.Opt_LossMoveTokenSoftPolicyMultiplier <= 0:
       raise ValueError('MoveTokenSoftPolicyTemp is set but LossMoveTokenSoftPolicyMultiplier is 0 (silent no-op refused)')
+    # OPTIMISTIC POLICY in the move-token decoder (2026-12-26). The flat optimistic head (OptimisticPolicyWeight) cannot
+    # be served on a move-token net; this is the same idea as a second readout of the decoder's tokens:
+    #   LossMoveTokenOptimisticPolicyMultiplier  weight of w * CE on the readout, w = sigmoid((z - Strength) * Alpha),
+    #       z = (target q - predicted q) / predicted sigma (OptimisticPolicyStrength / OptimisticPolicyAlpha, lc0 2 / 3):
+    #       trained only where the value head underestimates the outcome. Needs the uncertainty head.
+    #   MoveTokenOptimisticServeBlend  l in [0, 1]: served policy = (1 - l) * vanilla + l * optimistic (logits), written
+    #       into the export as one readout with blended weights. 0 = the plain net. One checkpoint can be exported at
+    #       several l.
+    self.Opt_LossMoveTokenOptimisticPolicyMultiplier = float(config_opt.get('LossMoveTokenOptimisticPolicyMultiplier', 0) or 0)
+    self.Opt_MoveTokenOptimisticServeBlend = float(config_opt.get('MoveTokenOptimisticServeBlend', 0) or 0)
+    #   MoveTokenOptimisticDetach  (bool, default false) the readout reads the detached token states: its loss trains
+    #       only the readout, the rest of the net trains exactly as without it (for switching it on in a running net).
+    self.Opt_MoveTokenOptimisticDetach = config_opt.get('MoveTokenOptimisticDetach', False)
+    if not isinstance(self.Opt_MoveTokenOptimisticDetach, bool):
+      raise ValueError(f'MoveTokenOptimisticDetach must be true or false, got {self.Opt_MoveTokenOptimisticDetach!r}')
+    if self.Opt_MoveTokenOptimisticDetach and self.Opt_LossMoveTokenOptimisticPolicyMultiplier <= 0:
+      raise ValueError('MoveTokenOptimisticDetach is set but LossMoveTokenOptimisticPolicyMultiplier is 0 (silent no-op refused)')
+    if self.Opt_LossMoveTokenOptimisticPolicyMultiplier < 0 or not 0.0 <= self.Opt_MoveTokenOptimisticServeBlend <= 1.0:
+      raise ValueError('LossMoveTokenOptimisticPolicyMultiplier must be >= 0 and MoveTokenOptimisticServeBlend in [0, 1]')
+    if self.Opt_LossMoveTokenOptimisticPolicyMultiplier > 0:
+      if not self.NetDef_UseMoveTokens:
+        raise ValueError('LossMoveTokenOptimisticPolicyMultiplier > 0 but UseMoveTokens is off (silent no-op refused)')
+      if not float(config_opt.get('LossUNCMultiplier', 0) or 0) > 0:
+        raise ValueError('LossMoveTokenOptimisticPolicyMultiplier needs the uncertainty head (LossUNCMultiplier > 0)')
+    elif self.Opt_MoveTokenOptimisticServeBlend > 0:
+      raise ValueError('MoveTokenOptimisticServeBlend is set but LossMoveTokenOptimisticPolicyMultiplier is 0 (no readout to blend)')
     # MINIMAX READOUT: per-move value and value-after-reply heads folded into the policy
     # logit (architecture, not an aux readout). NetDef because it changes the graph.
     self.NetDef_MoveTokenMinimax = bool(config_net_def.get('MoveTokenMinimax', False))
@@ -2517,6 +2543,16 @@ class Configuration:
     _rs_on = config_net_def.get('ReplyStream', False)
     _rs_refuse(not isinstance(_rs_on, bool), f'ReplyStream must be true or false, got {_rs_on!r}')
     self.NetDef_ReplyStream = bool(_rs_on)
+    # Optimistic readout of the move-token decoder (review 2026-12-26): the lookahead and the reply stream add their
+    # own policy term AFTER the decoder and pick their candidates from its logits, so the readout would be trained
+    # without a term it is served with, and a serve blend would move the value outputs. The BT6 exporters
+    # (bt6_terms_export.py, the decoder step of bt6_trt_plugin_export.py) read pol.weight / mt_pol_bias directly and
+    # do not know the blend yet.
+    if self.Opt_LossMoveTokenOptimisticPolicyMultiplier > 0 and (self.NetDef_Lookahead or self.NetDef_ReplyStream):
+      raise ValueError('LossMoveTokenOptimisticPolicyMultiplier does not combine with Lookahead / ReplyStream')
+    if self.Opt_MoveTokenOptimisticServeBlend > 0 and config_net_def.get('BT6Hybrid', False):
+      raise ValueError('MoveTokenOptimisticServeBlend > 0 on a BT6 net: the BT6 exporters do not apply the blend yet '
+                       '(train with the readout at blend 0; the blended export is not built)')
     self.NetDef_ReplyK = self.NetDef_ReplyR = self.NetDef_ReplyLayers = self.NetDef_ReplyDim = 0
     self.NetDef_ReplySoftMinTemp = 0.0
     self.NetDef_ReplyToValue = self.NetDef_ReplyMateCheck = False

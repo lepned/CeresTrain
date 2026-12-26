@@ -1035,6 +1035,8 @@ def Train():
                     'move_tokens.v2_inject.', 'move_tokens.vord.', 'move_tokens.ev_head.', 'mt_ev_dir',
                     # 2026-11-12: the training-only soft-policy readout is a final layer of the same class as pol.
                     'move_tokens.spol.', 'move_tokens.mt_spol_bias',
+                    # 2026-12-26: the optimistic readout, same class
+                    'move_tokens.pol_opt.', 'move_tokens.mt_pol_opt_bias',
                     # 2026-09-11 review: the trunk-layer-mix gains are zero-init couplings of the same class as
                     # the injects (readers, not decoder body) -> same family, so a heads ratio treats them alike.
                     'move_tokens.mix_gain.',
@@ -1578,6 +1580,8 @@ def Train():
   # The move-token soft-policy readout is policy-family as well (same scaled-multiplier convention).
   if SECONDARY_POLICY_MULT is not None and float(getattr(core, 'mt_spol_w', 0) or 0) > 0:
     SECONDARY_WEIGHT_OVERRIDES['mt_spol_w'] = SECONDARY_POLICY_MULT * float(core.mt_spol_w)
+  if SECONDARY_POLICY_MULT is not None and float(getattr(core, 'mt_opol_w', 0) or 0) > 0:
+    SECONDARY_WEIGHT_OVERRIDES['mt_opol_w'] = SECONDARY_POLICY_MULT * float(core.mt_opol_w)
   if SECONDARY_VALUE2_MULT    is not None: SECONDARY_WEIGHT_OVERRIDES['value2_loss_weight']  = SECONDARY_VALUE2_MULT
   # Runde-3 (2026-08-29): value_rank er value-familie, policy_margin/refiner-
   # deep-sup er policy-familie, dp_surv foelger survival-multen — alle lakk
@@ -1945,6 +1949,7 @@ def Train():
       or getattr(core, 'mt_vord_w', 0) > 0
       or getattr(core, 'mt_aux_mlp_w', 0) > 0
       or getattr(core, 'mt_spol_w', 0) > 0
+      or getattr(core, 'mt_opol_w', 0) > 0
       # child-q distribution heads + Grill aux head (2026-10-07)
       or getattr(core, 'cq_abs_weight', 0) > 0 or getattr(core, 'cq_gap_weight', 0) > 0
       or getattr(core, 'grill_aux_weight', 0) > 0) and WORLD_SIZE > 1 and not MANUAL_GRAD_SYNC:

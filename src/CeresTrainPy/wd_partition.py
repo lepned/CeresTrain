@@ -70,7 +70,7 @@ def norm_owned_param_names(model):
 # auxiliary readouts (couplings and probes, not the heads' own matrices).
 HEAD_WEIGHT_DECAY_FAMILY = ('policy_head.', 'value_head.', 'value2_head.', 'hlg_head.', 'unc_head.', 'unc_policy.',
                             'mlh_head.', 'qdev_upper.', 'qdev_lower.', 'fry_policy.', 'bt6h.policy.',
-                            'move_tokens.pol.')
+                            'move_tokens.pol.', 'move_tokens.pol_opt.')
 _NAME_PREFIXES = ('_orig_mod.', 'module.')
 
 

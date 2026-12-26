@@ -2412,6 +2412,11 @@ class CeresNet(nn.Module):
       self.mt_qreg_w = float(getattr(config, 'Opt_LossMoveTokenQRegressionMultiplier', 0) or 0)
       self.mt_spol_w = float(getattr(config, 'Opt_LossMoveTokenSoftPolicyMultiplier', 0) or 0)
       self.mt_spol_temp = float(getattr(config, 'Opt_MoveTokenSoftPolicyTemp', 4))
+      # optimistic readout of the decoder (move_tokens.py `optimistic`): loss weight, the lc0 weighting and the serve blend
+      self.mt_opol_w = float(getattr(config, 'Opt_LossMoveTokenOptimisticPolicyMultiplier', 0) or 0)
+      self.mt_opol_strength = float(getattr(config, 'Opt_OptimisticPolicyStrength', 2.0))
+      self.mt_opol_alpha = float(getattr(config, 'Opt_OptimisticPolicyAlpha', 3.0))
+      self.mt_opol_blend = float(getattr(config, 'Opt_MoveTokenOptimisticServeBlend', 0) or 0)
       self.mt_minimax = bool(getattr(config, 'NetDef_MoveTokenMinimax', False))
       self.mt_mm_w = float(getattr(config, 'Opt_LossMoveTokenMinimaxMultiplier', 0) or 0)
       self.mt_reply = bool(getattr(config, 'NetDef_MoveTokenReplySup', False))
@@ -2460,6 +2465,8 @@ class CeresNet(nn.Module):
           rich_features=_mt_rich, value_pool=_mt_vpool, value_pool_detach=_mt_vpd,
           post_move=_mt_pm, post_move_blocks=getattr(config, 'NetDef_MoveTokenPostMoveBlocks', None),
           value_query=_mt_vq, value_order=(self.mt_vord_w > 0 or self.mt_qreg_w > 0), soft_policy=self.mt_spol_w > 0,
+          optimistic=self.mt_opol_w > 0, optimistic_blend=self.mt_opol_blend,
+          optimistic_detach=bool(getattr(config, 'Opt_MoveTokenOptimisticDetach', False)),
           opp_max=_mt_opp, opp_pool=_mt_opp_pool, write_back=_mt_wb,
           expected_value=_mt_ev, square_update=_mt_su, trunk_mix=len(_mt_mix), rel_bias=_mt_rel,
           gives_check=bool(getattr(config, 'NetDef_MoveTokenGivesCheck', False)),
@@ -4467,6 +4474,35 @@ class CeresNet(nn.Module):
         # policy loss) and destabilized the s7 preflight at peak LR.
         opt_loss = (_op_w * _op_ce).mean()
 
+    # Move-token OPTIMISTIC policy (config Opt_LossMoveTokenOptimisticPolicyMultiplier, 2026-12-26): the same weighting
+    # on the decoder's second readout (move_tokens `pol_opt`), which -- unlike the flat head above -- can be served
+    # (MoveTokenOptimisticServeBlend). Consume-and-clear; plain mean of w * CE (self-gating, see above).
+    mt_opol_loss = 0
+    # Gated on the READOUT, not on the weight: a per-batch weight override of 0 (secondary stream) must still leave
+    # the readout in the graph (DDP static graph: a constant set of used parameters), so the term is then 0 * sum.
+    if getattr(self, 'use_move_tokens', False) and getattr(self.move_tokens, 'optimistic', False) and not gradient_norm_logging_mode:
+      _oq = getattr(self.move_tokens, '_last_pol_opt', None)
+      if _oq is not None:
+        self.move_tokens._last_pol_opt = None
+        if not (getattr(self, 'mt_opol_w', 0) > 0 and value_out is not None and unc_out is not None and policy_out is not None):
+          mt_opol_loss = 0.0 * _oq.float().sum()
+          self._mt_opol_wmean = torch.zeros((), device=_oq.device)
+        else:
+          with torch.no_grad():
+            _oq_p = torch.softmax(value_out.float(), dim=-1)
+            _oq_tq = (value_target[:, 0] - value_target[:, 2]).float()
+            if getattr(self, 'unc_self_error', False):
+              _oq_sigma = unc_out.float().abs().reshape(-1).sqrt() + 1e-5   # unc predicts sigma^2
+            else:
+              _oq_sigma = unc_out.float().abs().reshape(-1) + 1e-5
+            _oq_z = (_oq_tq - (_oq_p[:, 0] - _oq_p[:, 2])) / _oq_sigma
+            _oq_w = torch.sigmoid((_oq_z - self.mt_opol_strength) * self.mt_opol_alpha)
+          _oq_legal = policy_target > 0
+          _oq_masked = torch.where(_oq_legal, _oq.float(), torch.full_like(_oq.float(), -1e4))
+          _oq_ce = -(policy_target.float() * torch.log_softmax(_oq_masked, dim=-1)).sum(-1)
+          mt_opol_loss = (_oq_w * _oq_ce).mean()
+          self._mt_opol_wmean = _oq_w.mean().detach()
+
     # Runde-3-fiks 2026-08-29: gate paa VEKT i tillegg til None — forward
     # substituerer dummy-aliaser (value2->value1, mlh/qdev/unc_policy->unc)
     # for eksport-signaturen, saa None-gating alene scoret aliasene som ekte
@@ -4810,6 +4846,7 @@ class CeresNet(nn.Module):
         + (self.mt_aux_mlp_w * mt_aux_loss if not isinstance(mt_aux_loss, int) else 0)
         + (self.mt_vord_w * mt_vord_loss if not isinstance(mt_vord_loss, int) else 0)
         + (self.mt_spol_w * mt_spol_loss if not isinstance(mt_spol_loss, int) else 0)
+        + (max(getattr(self, 'mt_opol_w', 0), 1e-30) * mt_opol_loss if not isinstance(mt_opol_loss, int) else 0)
         + (self.mt_qreg_w * mt_qreg_loss if not isinstance(mt_qreg_loss, int) else 0)
         + (self.mt_mm_w * mt_mm_loss if not isinstance(mt_mm_loss, int) else 0)
         + (self.mt_act_w * mt_act_loss if not isinstance(mt_act_loss, int) else 0)
@@ -4854,6 +4891,7 @@ class CeresNet(nn.Module):
           + (self.mt_aux_mlp_w * mt_aux_loss if not isinstance(mt_aux_loss, int) else 0)
           + (self.mt_vord_w * mt_vord_loss if not isinstance(mt_vord_loss, int) else 0)
           + (self.mt_spol_w * mt_spol_loss if not isinstance(mt_spol_loss, int) else 0)
+          + (max(getattr(self, 'mt_opol_w', 0), 1e-30) * mt_opol_loss if not isinstance(mt_opol_loss, int) else 0)
           + (self.mt_qreg_w * mt_qreg_loss if not isinstance(mt_qreg_loss, int) else 0)
           + (self.mt_mm_w * mt_mm_loss if not isinstance(mt_mm_loss, int) else 0)
           # pi-edge is a policy-target CE (rel-aux is neither family: kept out).
@@ -5037,6 +5075,9 @@ class CeresNet(nn.Module):
         self._log("mt_aux_mlp_policy_loss" + stat_suffix, mt_aux_loss, step=num_pos)
       if not isinstance(mt_spol_loss, int):
         self._log("mt_soft_policy_loss" + stat_suffix, mt_spol_loss, step=num_pos)
+      if not isinstance(mt_opol_loss, int):
+        self._log("mt_optimistic_policy_loss" + stat_suffix, mt_opol_loss, step=num_pos)
+        self._log("mt_optimistic_weight_mean" + stat_suffix, self._mt_opol_wmean, step=num_pos)
       if not isinstance(mt_vord_loss, int):
         self._log("mt_vord_loss" + stat_suffix, mt_vord_loss, step=num_pos)
         for _k, _v in _vo_log.items():

@@ -37,6 +37,11 @@ def _is_opacity_key(key: str) -> bool:
   return ".attention.attn_opacity." in key or (key.startswith("move_stream.") and ".opac." in key)
 
 
+def _is_optimistic_readout_key(key: str) -> bool:
+  """The move-token decoder's optimistic policy readout (move_tokens.py `pol_opt` + its per-move bias)."""
+  return key.startswith("move_tokens.pol_opt.") or key == "move_tokens.mt_pol_opt_bias"
+
+
 def is_switch_parameter(key: str, config) -> bool:
   """True for a state_dict key that an NBT-BT6 hybrid switch may ADD on resume:
      * the reader parameters of an inner layer (BT6TermsInnerLayers widened): transformer_layer.B.inner.J.<reader>
@@ -46,6 +51,11 @@ def is_switch_parameter(key: str, config) -> bool:
   # gain is 0, so the bias is absent at insertion. Without OpacityZeroStart the bias is NOT an identity: refused.
   if _is_opacity_key(key):
     return bool(getattr(config, 'NetDef_OpacityZeroStart', False))
+  # the decoder's optimistic readout (2026-12-26): a second readout of the same tokens, read by nothing else. With
+  # MoveTokenOptimisticServeBlend 0 the net computes what the checkpoint computed; its values are free.
+  if _is_optimistic_readout_key(key):
+    return (float(getattr(config, 'Opt_LossMoveTokenOptimisticPolicyMultiplier', 0) or 0) > 0
+            and float(getattr(config, 'Opt_MoveTokenOptimisticServeBlend', 0) or 0) == 0)
   if not getattr(config, 'NetDef_BT6Hybrid', False):
     return False
   if _is_reader_key(key):
@@ -88,7 +98,7 @@ def check_identity(model, new_keys) -> dict:
      t_edge = 0); shared smolgen: prep layer weight and bias 0 (the generator is free).
   These ARE the from-scratch initial values; the check guards against a later change of an init. Returns counts."""
   sd = model.state_dict()
-  bad, readers, smolgen, opacity = [], 0, 0, 0
+  bad, readers, smolgen, opacity, optimistic = [], 0, 0, 0, 0
   opacity_modules = set()
   for key in new_keys:
     value = sd[key].detach().float()
@@ -99,6 +109,8 @@ def check_identity(model, new_keys) -> dict:
                           else key.rsplit(".opac.", 1)[0] + ".opac.")
       if (key.endswith(".gain") or key.endswith(".one_w") or key.endswith(".path_in.weight")) and float(value.abs().max()) != 0.0:
         bad.append(key)
+    elif _is_optimistic_readout_key(key):
+      optimistic += 1                                   # free: nothing reads it at blend 0
     elif _is_reader_key(key):
       readers += 1
       if key.endswith(".We"):
@@ -117,7 +129,8 @@ def check_identity(model, new_keys) -> dict:
   if no_gain:
     raise RuntimeError(f"CheckpointResumeAllowNewParameters: opacity modules without the zero-start gain (OpacityZeroStart): "
                        f"{no_gain[:12]}")
-  return {"reader tensors": readers, "shared-smolgen tensors": smolgen, "opacity tensors": opacity}
+  return {"reader tensors": readers, "shared-smolgen tensors": smolgen, "opacity tensors": opacity,
+          **({"optimistic-readout tensors": optimistic} if optimistic else {})}
 
 
 def remap_optimizer_state(optimizer, loaded_state: dict, model, new_names) -> tuple:

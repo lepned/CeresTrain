@@ -340,6 +340,7 @@ class MoveTokenDecoder(nn.Module):
                rich_features: bool = False, value_pool: str = 'meanmax',
                value_pool_detach: bool = True, post_move: bool = False, post_move_blocks=None,
                value_query: bool = False, value_order: bool = False, soft_policy: bool = False,
+               optimistic: bool = False, optimistic_blend: float = 0.0, optimistic_detach: bool = False,
                opp_max: int = 0, opp_pool: bool = False, write_back: bool = False,
                expected_value: bool = False, square_update: bool = False, trunk_mix: int = 0,
                minimax: bool = False,
@@ -461,6 +462,21 @@ class MoveTokenDecoder(nn.Module):
     # temperature-flattened policy target (config Opt_LossMoveTokenSoftPolicyMultiplier). Never exported.
     self.soft_policy = bool(soft_policy)
     self._last_spol = None
+    # optimistic (2026-12-26; config Opt_LossMoveTokenOptimisticPolicyMultiplier): a second 4-slot readout `pol_opt`
+    # (+ its own per-move bias) on the same tokens, trained with the optimistic weighting (ceres_net: only where the
+    # value head underestimates the outcome, in units of the net's own uncertainty). In training it is a stash like
+    # the soft policy. At eval with optimistic_blend l > 0 the SERVED policy is the logit blend
+    #   (1 - l) * vanilla + l * optimistic
+    # written as ONE readout with the blended weight and bias, so the exported graph has the shape of the plain net.
+    self.optimistic = bool(optimistic)
+    self.optimistic_blend = float(optimistic_blend)
+    # optimistic_detach (MoveTokenOptimisticDetach): the readout reads the DETACHED token states, so its loss trains
+    # only the readout and its bias -- no gradient into the decoder or the trunk; every other parameter trains exactly
+    # as without the readout.
+    self.optimistic_detach = bool(optimistic_detach)
+    self._last_pol_opt = None
+    assert 0.0 <= self.optimistic_blend <= 1.0 and (self.optimistic or self.optimistic_blend == 0.0), \
+        'MoveTokenOptimisticServeBlend: in [0, 1], and the optimistic readout must exist'
     # 2026-09-02 evening knobs (X-program items 1 and 3):
     #  rich_features: +17 per-token inputs derived in-graph from the board and the
     #    visibility maps - mover one-hot (6), captured one-hot (6), promotion-rank flag
@@ -651,6 +667,15 @@ class MoveTokenDecoder(nn.Module):
       with torch.no_grad():
         self.spol.weight.uniform_(-0.02, 0.02, generator=torch.Generator().manual_seed(0x0B0E))
       self.mt_spol_bias = nn.Parameter(torch.zeros(1858))
+    if self.optimistic:
+      assert not (self.optimistic_blend > 0 and (self.value_pool != 'meanmax' or self.expected_value)), \
+          'MoveTokenOptimisticServeBlend: the value pool / expected value would read a policy the value was not trained with'
+      _rng = torch.get_rng_state()                      # as for spol: every other init stays unchanged
+      self.pol_opt = nn.Linear(dm, 4, bias=False)
+      torch.set_rng_state(_rng)
+      with torch.no_grad():
+        self.pol_opt.weight.uniform_(-0.02, 0.02, generator=torch.Generator().manual_seed(0x0B0F))
+      self.mt_pol_opt_bias = nn.Parameter(torch.zeros(1858))
     # Per-move bias table (1858). pol_bias=False keeps it as a frozen zero BUFFER so the
     # graph/diagnostics are unchanged and the token features must carry the whole logit.
     if pol_bias:
@@ -1024,7 +1049,14 @@ class MoveTokenDecoder(nn.Module):
       r_tok = self.mm_r(xo).squeeze(-1)
       if self.training:
         self._last_minimax = (v_tok, r_tok)
-    tok = self.pol(xo)                                                       # [B,M,4]
+    _pol_bias = self.mt_pol_bias
+    if self.optimistic and not self.training and self.optimistic_blend > 0:
+      # served blend: one readout with the blended weight (and bias) -- the graph of the plain net
+      tok = F.linear(xo, torch.lerp(self.pol.weight, self.pol_opt.weight, self.optimistic_blend))
+      _pol_bias = torch.lerp(self.mt_pol_bias.to(self.mt_pol_opt_bias.dtype), self.mt_pol_opt_bias, self.optimistic_blend)
+    else:
+      tok = self.pol(xo)                                                     # [B,M,4]
+    _tok_base = tok
     if self.w_ep is not None:
       tok = tok + (e_rows.to(tok.dtype) @ self.w_ep.to(tok.dtype))            # [B,M,1] onto the 4 slots
     if self.king_offset_bias:
@@ -1032,10 +1064,20 @@ class MoveTokenDecoder(nn.Module):
     if self.minimax:
       # alpha zero-init => identity at the switch; the readout earns its weight.
       tok = tok + (self.mm_alpha_v * v_tok + self.mm_alpha_r * r_tok).unsqueeze(-1)
+    if self.optimistic and not self.training:
+      self._last_pol_opt = None
+    if self.optimistic and self.training:
+      # the optimistic logits share the vanilla readout's extra terms (edge / king-offset / minimax), detached: the
+      # main policy loss owns them. Stashed for the loss (consumed in ceres_net). Not traced at export.
+      _otok = self.pol_opt(xo.detach() if self.optimistic_detach else xo) + (tok - _tok_base).detach()
+      _otok = torch.where(valid.unsqueeze(-1), _otok, torch.full_like(_otok, MT_FLOOR))
+      _obuf = torch.full((B, 4096, 4), MT_FLOOR, device=tok.device, dtype=tok.dtype)
+      _obuf = _obuf.scatter(1, sel.unsqueeze(-1).expand(-1, -1, 4), _otok)
+      self._last_pol_opt = _obuf.reshape(B, 16384).index_select(1, self.mv_pair_slot) + self.mt_pol_opt_bias.to(tok.dtype)
     tok = torch.where(valid.unsqueeze(-1), tok, torch.full_like(tok, MT_FLOOR))
     buf = torch.full((B, 4096, 4), MT_FLOOR, device=tok.device, dtype=tok.dtype)
     buf = buf.scatter(1, sel.unsqueeze(-1).expand(-1, -1, 4), tok)
-    pol = buf.reshape(B, 16384).index_select(1, self.mv_pair_slot) + self.mt_pol_bias.to(tok.dtype)
+    pol = buf.reshape(B, 16384).index_select(1, self.mv_pair_slot) + _pol_bias.to(tok.dtype)
     if self.soft_policy and not self.training:
       self._last_spol = None   # never leave a stale training stash for an eval-mode loss (e.g. after a gradnorm pass)
     if self.soft_policy and self.training:
