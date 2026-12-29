@@ -2793,6 +2793,13 @@ def Train():
   # and no other random draw of the run moves when the option is switched on.
   HISTORY_MASK_FRACTION = float(getattr(config, 'Data_HistoryMaskFraction', 0) or 0)
   _hm_masked = _hm_seen = 0
+  # Cross-rank interval averages ('avg/...' in TensorBoard, AVG line in the log). The TRAIN line and the per-batch
+  # scalars come from rank 0 alone, i.e. from the few shards its own dataset workers read. The collective below runs
+  # on the show_losses cadence, which every rank reaches in the same iteration as long as num_pos advances the same
+  # on all of them; hard replay breaks that (replayed rows are not counted), so there the average stays local.
+  _avg_prev = None
+  _avg_collective = IS_DISTRIBUTED and HARD_REPLAY_SIZE == 0
+  _avg_dev = torch.device('cpu') if (IS_DISTRIBUTED and dist.get_backend() == 'gloo') else device
   _hm_generator = None
   if HISTORY_MASK_FRACTION > 0 and not config.Exec_ExportOnly:
     from history_mask import apply_history_mask, make_history_mask_generator
@@ -2870,6 +2877,24 @@ def Train():
       if HISTORY_MASK_FRACTION > 0 and _hm_seen > 0:
         core._log("history_mask_share", float(_hm_masked) / _hm_seen, step=num_pos)   # realised share since the last log
         _hm_masked = _hm_seen = 0
+      _avg_now = loss_calc.totals()
+      _avg_d = torch.tensor([_a - _b for _a, _b in zip(_avg_now, _avg_prev or [0.0] * len(_avg_now))], dtype=torch.float32)
+      _avg_prev = _avg_now
+      if _avg_collective:
+        _avg_d = _avg_d.to(_avg_dev)
+        dist.all_reduce(_avg_d, op=dist.ReduceOp.SUM)   # every rank, same iteration
+      _avg = dict(zip(loss_calc.AVG_FIELDS, _avg_d.tolist()))
+      if IS_MASTER and _avg['COUNT'] > 0:
+        _avg_n = _avg['COUNT']
+        _avg_out = {_f.lower(): _avg[_f] / _avg_n for _f in loss_calc.AVG_FIELDS if not _f.endswith('COUNT') and _f != 'VALUE_DIFF_LOSS'}
+        if _avg['VALUE_DIFF_COUNT'] > 0:
+          _avg_out['value_diff_loss'] = _avg['VALUE_DIFF_LOSS'] / _avg['VALUE_DIFF_COUNT']
+        for _k, _v in _avg_out.items():
+          writer.add_scalar('avg/' + _k, _v, num_pos)
+        writer.add_scalar('avg/batches', _avg_n, num_pos)
+        # value loss, policy loss, value accuracy, policy accuracy, batches averaged over (all ranks)
+        print('AVG:', num_pos, ',', _avg_out['value_loss'], ',', _avg_out['policy_loss'], ',', _avg_out['value_acc'], ',',
+              _avg_out['policy_acc'], ',', int(_avg_n), flush=True)
 
     is_accumulating = ((batch_accumulation_counter + 1) % num_batches_gradient_accumulate) != 0
 

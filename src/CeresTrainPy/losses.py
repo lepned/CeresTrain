@@ -128,7 +128,20 @@ class LossCalculator():
     self.model = model
 
 
+  # Sums carried into the run totals behind the cross-rank interval averages (train.py, TensorBoard 'avg/...').
+  AVG_FIELDS = ('COUNT', 'VALUE_LOSS', 'POLICY_LOSS', 'VALUE_ACC', 'POLICY_ACC', 'VALUE2_LOSS', 'UNC_LOSS',
+                'UNCERTAINTY_POLICY_LOSS', 'Q_DEVIATION_LOWER_LOSS', 'Q_DEVIATION_UPPER_LOSS', 'MLH_LOSS',
+                'VALUE_DIFF_LOSS', 'VALUE_DIFF_COUNT')
+
+  def totals(self):
+    """Sums since the start of the run, one per AVG_FIELDS entry; reset_counters does not clear them."""
+    return [self._run_totals[_f] + float(getattr(self, 'PENDING_' + _f)) for _f in self.AVG_FIELDS]
+
   def reset_counters(self):
+    # Fold the interval that ends here into the run totals (the first call, from __init__, has nothing to fold).
+    _rt = self.__dict__.setdefault('_run_totals', {_f: 0.0 for _f in self.AVG_FIELDS})
+    for _f in self.AVG_FIELDS:
+      _rt[_f] += float(getattr(self, 'PENDING_' + _f, 0))
     self.PENDING_COUNT = 0
     self.PENDING_VALUE_LOSS = 0
     self.PENDING_POLICY_LOSS = 0
